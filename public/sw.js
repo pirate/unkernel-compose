@@ -21,16 +21,23 @@ async function guestFetch(event, match) {
   client.postMessage(message, [channel.port2, ...(body ? [body] : [])]);
   try {
     const result = await reply, headers = new Headers(result.headers);
-    // Service workers cannot intercept opaque-origin iframe navigations. Keep
-    // the URL origin for routing, but disable scripts so container HTML cannot
-    // reach the dashboard's Docker control channel or browser storage.
-    headers.set('Content-Security-Policy', "sandbox allow-same-origin allow-forms allow-downloads; script-src 'none'");
+    let body = result.body;
+    // Keep arbitrary guest scripts isolated from the VM's origin. The example
+    // opts into one host-owned benchmark module, authorised by an unpredictable
+    // nonce generated after receiving its HTML. The guest cannot grant that
+    // nonce to its own scripts or substitute its own benchmark implementation.
+    if (headers.get('X-Unkernel-Compose-Demo') === '1' && headers.get('Content-Type')?.startsWith('text/html')) {
+      const nonce = crypto.randomUUID();
+      const html = new TextDecoder().decode(body).replace('<script type="module" src="./benchmark.js"></script>', '');
+      body = `${html}<script type="module" nonce="${nonce}" src="${new URL('benchmark.js', scope).href}"></script>`;
+      headers.set('Content-Security-Policy', `sandbox allow-same-origin allow-scripts allow-forms allow-downloads; script-src 'nonce-${nonce}'; object-src 'none'; base-uri 'none'`);
+    } else headers.set('Content-Security-Policy', "sandbox allow-same-origin allow-forms allow-downloads; script-src 'none'; object-src 'none'; base-uri 'none'");
     headers.set('Cross-Origin-Embedder-Policy', 'require-corp');
     // Permit the preview wrapper to embed the response while CSP prevents
     // guest scripts from reaching the host's control channel or storage.
     headers.set('Cross-Origin-Resource-Policy', 'cross-origin');
     headers.delete('set-cookie'); headers.delete('content-length');
-    return new Response(request.method === 'HEAD' || [204, 205, 304].includes(result.status) ? null : result.body, { status: result.status, statusText: result.statusText, headers });
+    return new Response(request.method === 'HEAD' || [204, 205, 304].includes(result.status) ? null : body, { status: result.status, statusText: result.statusText, headers });
   } catch (error) { return new Response(error.message, { status: 502 }); }
 }
 self.addEventListener('fetch', event => {

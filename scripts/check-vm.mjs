@@ -1,4 +1,5 @@
 import { startDocker } from '../public/docker.js';
+import { createFilesystem } from '../public/filesystem.js';
 import assert from 'node:assert/strict';
 import { gunzipSync } from 'node:zlib';
 import { readFile, readdir, stat } from 'node:fs/promises';
@@ -52,6 +53,33 @@ try {
   assert.equal(second.visits, first.visits + 1);
   assert.equal(second.requests, first.requests + 1);
   console.log('Full stack:', second);
+  for (const [runtime, port] of [['node', 3000], ['django', 8000]]) {
+    for (const database of ['postgres', 'redis']) {
+      const request = async () => {
+        const response = await vm.fetch(`http://127.0.0.1:${port}/benchmark/${database}/`, { method: 'POST' });
+        assert.equal(response.status, 200, `${runtime} → ${database}`);
+        return response.json();
+      };
+      const before = await request(), after = await request();
+      assert.equal(after.runtime, runtime);
+      assert.equal(after.database, database);
+      assert.equal(Number(after.value), Number(before.value) + 1);
+      assert.ok(after.databaseMs > 0);
+      console.log('Database transaction:', after);
+    }
+  }
+  const files = createFilesystem(vm);
+  const containers = await files();
+  const postgres = containers.items.find(item => item.name === 'compose-postgres-1');
+  assert.ok(postgres);
+  const volumes = await files({ container: postgres.container });
+  const volume = volumes.items.find(item => item.mount === '/var/lib/postgresql/data');
+  assert.ok(volume);
+  const directory = await files({ container: postgres.container, mount: volume.mount });
+  assert.ok(directory.items.some(item => item.name === 'PG_VERSION'));
+  const version = await files({ container: postgres.container, mount: volume.mount, path: ['PG_VERSION'], action: 'preview' });
+  assert.equal(Buffer.from(version.data, 'base64').toString().trim(), '17');
+  await assert.rejects(files({ container: postgres.container, mount: volume.mount, path: ['..', 'etc'] }), /Invalid file path/);
   await sh('cd /root/compose && docker compose down && docker compose up -d');
   let persisted;
   for (let attempt = 0; attempt < 60; attempt++) {

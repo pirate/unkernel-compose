@@ -29,6 +29,7 @@ def benchmark(request, database):
     response = JsonResponse({"runtime": "django", "database": database, "value": value,
                              "databaseMs": (perf_counter() - started) * 1000})
     response["Cache-Control"] = "no-store"
+    response["Access-Control-Allow-Origin"] = "*"
     return response
 
 

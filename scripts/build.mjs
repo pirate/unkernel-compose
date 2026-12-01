@@ -10,6 +10,7 @@ await rm('dist', { recursive: true, force: true });
 await mkdir('dist/vendor', { recursive: true });
 await cp('public', 'dist', { recursive: true });
 await copyFile('examples/docker-compose.yml', 'dist/compose.yaml');
+await copyFile('examples/node/benchmark.js', 'dist/benchmark.js');
 const files = {};
 for (const file of await readdir('examples', { recursive: true })) {
   if ((await stat(`examples/${file}`)).isFile() && file !== 'docker-compose.yml') files[file] = await readFile(`examples/${file}`, 'utf8');
