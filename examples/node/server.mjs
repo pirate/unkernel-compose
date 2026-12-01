@@ -41,6 +41,6 @@ http.createServer(async (request, response) => {
       .end(template.replace(/\{\{(\w+)\}\}/g, (_, key) => escape(data[key] ?? '')));
   } catch (error) {
     if (request.url.startsWith('/benchmark/')) { json(response, 503, { error: error.message }); return; }
-    response.writeHead(503, { 'Content-Type': 'text/html; charset=utf-8', 'Retry-After': '5' }).end(`<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>Starting Django</title><style>body{background:#101418;color:#e5eaf0;font:18px system-ui;padding:48px}a{color:#5ee2a0}</style><h1>Starting Django</h1><p>${escape(error.message)}</p><a href="./">Try again</a>`);
+    response.writeHead(503, { 'Content-Type': 'text/html; charset=utf-8', 'Retry-After': '5' }).end(`<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>Starting Django</title><style>body{background:#101418;color:#e5eaf0;font:18px system-ui;padding:48px}a{color:#93aaca}</style><h1>Starting Django</h1><p>${escape(error.message)}</p><a href="./">Try again</a>`);
   }
 }).listen(3000, '0.0.0.0', () => console.log('Node frontend listening on :3000'));

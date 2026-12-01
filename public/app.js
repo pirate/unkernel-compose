@@ -2,12 +2,13 @@ import { Terminal } from './vendor/xterm.mjs';
 import { FitAddon } from './vendor/addon-fit.mjs';
 import { ComposeClient, routeGuestRequests } from './client.js';
 import { mountFileViewer } from './file-viewer.js';
+import { mountBenchmark } from './benchmark.js';
 
 const $ = selector => document.querySelector(selector);
 const terminal = new Terminal({ fontSize: 14, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', convertEol: true,
-  cursorBlink: true, scrollback: 5000, theme: { background: '#0c1014', foreground: '#d3dce5', cursor: '#5ee2a0', green: '#5ee2a0' } });
+  cursorBlink: true, scrollback: 5000, theme: { background: '#0c1014', foreground: '#d3dce5', cursor: '#93aaca', green: '#a9b8cc' } });
 const fit = new FitAddon(); terminal.loadAddon(fit); terminal.open($('#terminal')); fit.fit();
-let client, current = { status: 'Stopped' }, rendered = '';
+let client, benchmark, current = { status: 'Stopped' }, rendered = '';
 function error(err) { $('#error').hidden = false; $('#error').textContent = err.message || String(err); }
 async function run(fn) {
   $('#error').hidden = true;
@@ -41,6 +42,10 @@ function render(state) {
   if (state.error) error(new Error(state.error));
   else if (state.status === 'Loading' || (running && previousStatus !== 'Running')) $('#error').hidden = true;
   const containers = state.containers || [];
+  // Wait for both published application ports; a running VM alone does not
+  // imply that Compose has finished installing and starting the example.
+  benchmark?.setAvailable(running && [3000, 8000].every(port => containers.some(container =>
+    container.State === 'running' && container.Ports.includes(`:${port}->`))));
   $('#count').textContent = containers.length;
   const signature = JSON.stringify([containers, busy, running]);
   if (signature === rendered) return;
@@ -87,6 +92,19 @@ await run(async () => {
   sessionStorage.removeItem('unkernel-compose-isolation');
   client = new ComposeClient();
   mountFileViewer(client, $('#files'));
+  benchmark = mountBenchmark({ proxyBase: new URL('./', location.href).href, available: false, async prepare() {
+    // Docker publishes ports before npm finishes installing. Probe the actual
+    // benchmark handlers before timing writes; GET returns 405 without changing
+    // database state. Keep startup time out of the latency measurements.
+    for (let attempt = 0; attempt < 60; attempt++) {
+      if (current.status !== 'Running') throw new Error('Start the VM to run the benchmark.');
+      const responses = await Promise.allSettled([3000, 8000].map(port =>
+        client.call('fetch', { port, path: '/benchmark/redis/' }, 10000)));
+      if (responses.every(result => result.status === 'fulfilled' && result.value.status === 405)) return;
+      await new Promise(resolve => setTimeout(resolve, 2000));
+    }
+    throw new Error('Node and Django are still starting. Run the benchmark again when they are ready.');
+  } });
   client.addEventListener('state', ({ data }) => render(data));
   client.addEventListener('output', ({ data }) => terminal.write(data.text));
   client.addEventListener('progress', ({ data }) => { $('#progress').textContent = data.message; });

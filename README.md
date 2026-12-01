@@ -24,7 +24,7 @@ That means an ordinary Compose stack can become a browser application. PostgreSQ
 2. Click **Start VM**, then **Compose up**.
 3. Open **:3000** on the Node container to view the frontend in another tab.
 4. Click **Make another request**. Django stores a visit in PostgreSQL and increments Redis's counter.
-5. Run the live benchmark to compare **Browser ↔ Node/Django ↔ PostgreSQL/Redis**. Each path reports throughput, p50/p95 browser latency, database time, and HTTP/runtime overhead.
+5. Use the benchmark at the top of the main page to compare **Browser ↔ Node/Django ↔ PostgreSQL/Redis**. Each path reports throughput, p50/p95 browser latency, database time, and HTTP/runtime overhead.
 
 The included [Compose project](examples/) runs four ordinary images:
 
