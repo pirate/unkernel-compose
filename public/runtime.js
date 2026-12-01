@@ -44,7 +44,7 @@ async function boot({ cpus = 4, memoryMiB = 1536, wisp = 'wss://tlsnotary.archiv
   if (![1, 2, 4, 8].includes(cpus) || ![512, 1024, 1536, 2048, 4096].includes(memoryMiB)) throw new Error('Invalid VM size');
   if (!/^wss:\/\//.test(wisp)) throw new Error('Use a wss:// Wisp URL');
   booting = (async () => {
-    update({ status: 'Loading', busy: true });
+    update({ status: 'Loading', busy: true, error: '' });
     // Hold an origin-wide lock for the VM lifetime so owner changes and old
     // deployments never write the same ext4 disk. A closing worker may need a
     // moment to release it, so a replacement waits instead of racing recovery.
@@ -53,9 +53,44 @@ async function boot({ cpus = 4, memoryMiB = 1536, wisp = 'wss://tlsnotary.archiv
         await new Promise(release => { releaseLock = release; resolve(); });
       }).catch(reject);
     });
-    const response = await fetch('./image.json');
+    const response = await fetch('./image.json', { cache: 'no-cache' });
     if (!response.ok) throw new Error(`Image metadata: HTTP ${response.status}`);
     const image = await response.json(), parts = new Map();
+    async function readPart(index, offset, length) {
+      const url = new URL(`./docker-${image.sha256}.erofs.${index}`, import.meta.url).href;
+      const size = Math.min(image.partSize, image.size - index * image.partSize);
+      if (!parts.has(index)) parts.set(index, { http: HttpBase.open(url, { strict: true, prefetch: false }) });
+      const part = parts.get(index);
+      if (!part.full) {
+        try {
+          const http = await part.http;
+          if (http.size !== size) throw new Error('Incomplete base image');
+          return await http.read(offset, length);
+        } catch (error) {
+          // Pages redeploys change ETags even for immutable, identical bytes.
+          // Recover a failed range by validating the complete bounded part,
+          // rather than exposing a transient CDN failure as a guest I/O error.
+          output(`\r\nRetrying image part ${index + 1}: ${error.message}\r\n`);
+        }
+      }
+      part.full ||= (async () => {
+        for (let attempt = 0; ; attempt++) {
+          try {
+            const response = await fetch(url, { cache: 'reload', signal: AbortSignal.timeout(60000) });
+            if (!response.ok) throw new Error(`Image part: HTTP ${response.status}`);
+            const bytes = new Uint8Array(await response.arrayBuffer());
+            const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map(value => value.toString(16).padStart(2, '0')).join('');
+            if (bytes.length !== size || digest !== image.partHashes?.[index]) throw new Error('Base image part hash mismatch');
+            part.http = undefined;
+            return bytes;
+          } catch (error) {
+            if (attempt === 2) throw error;
+            await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1)));
+          }
+        }
+      })();
+      return (await part.full).subarray(offset, offset + length);
+    }
     let diskBytes = 0, lastProgress = 0;
     const base = {
       size: image.size, identity: `sha256:${image.sha256}`,
@@ -63,12 +98,9 @@ async function boot({ cpus = 4, memoryMiB = 1536, wisp = 'wss://tlsnotary.archiv
         const bytes = new Uint8Array(length);
         for (let copied = 0; copied < length;) {
           const index = Math.floor((offset + copied) / image.partSize);
-          if (!parts.has(index)) parts.set(index, HttpBase.open(new URL(`./docker-${image.sha256}.erofs.${index}`, import.meta.url).href, { strict: true, prefetch: false }));
-          const part = await parts.get(index);
-          if (part.size !== Math.min(image.partSize, image.size - index * image.partSize)) throw new Error('Incomplete base image');
           const local = (offset + copied) % image.partSize;
-          const count = Math.min(length - copied, part.size - local);
-          bytes.set(await part.read(local, count), copied);
+          const count = Math.min(length - copied, image.partSize - local);
+          bytes.set(await readPart(index, local, count), copied);
           copied += count;
         }
         diskBytes += length;

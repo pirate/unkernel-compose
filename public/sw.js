@@ -26,8 +26,8 @@ async function guestFetch(event, match) {
     // reach the dashboard's Docker control channel or browser storage.
     headers.set('Content-Security-Policy', "sandbox allow-same-origin allow-forms allow-downloads; script-src 'none'");
     headers.set('Cross-Origin-Embedder-Policy', 'require-corp');
-    // A sandboxed frame has an opaque origin, even when its URL is local.
-    // CORP must allow that embedding; CSP still isolates its scripts/storage.
+    // Permit the preview wrapper to embed the response while CSP prevents
+    // guest scripts from reaching the host's control channel or storage.
     headers.set('Cross-Origin-Resource-Policy', 'cross-origin');
     headers.delete('set-cookie'); headers.delete('content-length');
     return new Response(request.method === 'HEAD' || [204, 205, 304].includes(result.status) ? null : result.body, { status: result.status, statusText: result.statusText, headers });

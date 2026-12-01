@@ -25,11 +25,12 @@ for (const [source, target] of [
 ]) await copyFile(`node_modules/${source}`, `dist/vendor/${target}`);
 // Bounded, immutable parts avoid cold CDN failures on large range responses.
 // The guest sees the original EROFS byte offsets and downloads only its reads.
-const size = (await stat(image)).size, partSize = 16 * 1024 ** 2;
+const size = (await stat(image)).size, partSize = 16 * 1024 ** 2, partHashes = [];
 for (let offset = 0; offset < size; offset += partSize) {
-  await writeFile(`dist/docker-${digest}.erofs.${offset / partSize}`,
-    createReadStream(image, { start: offset, end: Math.min(offset + partSize, size) - 1 }));
+  const part = await new Response(createReadStream(image, { start: offset, end: Math.min(offset + partSize, size) - 1 })).arrayBuffer();
+  partHashes.push(createHash('sha256').update(new Uint8Array(part)).digest('hex'));
+  await writeFile(`dist/docker-${digest}.erofs.${offset / partSize}`, new Uint8Array(part));
 }
-await writeFile('dist/image.json', JSON.stringify({ size, partSize, sha256: digest }));
+await writeFile('dist/image.json', JSON.stringify({ size, partSize, sha256: digest, partHashes }));
 await writeFile('dist/.nojekyll', '');
 console.log(`Built dist: ${(size / 1024 ** 2).toFixed(1)} MiB streamed image`);

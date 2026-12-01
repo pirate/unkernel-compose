@@ -95,7 +95,7 @@ flowchart TD
 - **Container networking:** Docker provides bridge networks, service DNS, and published ports inside Linux. A service worker forwards browser HTTP requests through the coordinator to the guest.
 - **Internet access:** Wisp transports outbound guest connections over WebSocket. The default ArchiveBox relay and its CA are configured in the image; the Network control accepts another Wisp endpoint. Docker uses Google's public registry mirror for common Docker Hub images.
 
-The guest runs arm64 images. Four virtual CPUs share the device's real CPU time; for explicit one-core affinity use Compose `cpuset: "0"` (then `"1"`, `"2"`, `"3"` on other services). The bundled kernel supports CPU affinity but lacks Docker's CFS quota controls such as `cpus: 1`. Application tabs render container content in a sandbox; the port preview currently forwards HTTP, while raw TCP stays accessible to other containers inside Linux.
+The guest runs arm64 images. Four virtual CPUs share the device's real CPU time; for explicit one-core affinity use Compose `cpuset: "0"` (then `"1"`, `"2"`, `"3"` on other services). The bundled kernel supports CPU affinity but lacks Docker's CFS quota controls such as `cpus: 1`. Application tabs render server-generated HTML in a sandbox with scripts disabled to protect the VM's control channel. The port preview forwards HTTP; JavaScript frontends can use the client API above, while raw TCP stays accessible to other containers inside Linux.
 
 ## Build and run
 

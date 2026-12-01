@@ -36,6 +36,7 @@ function render(state) {
   for (const button of document.querySelectorAll('[data-compose], #refresh')) button.disabled = !running || busy;
   if (running || state.status === 'Stopped') $('#progress').textContent = busy ? 'Running Docker command…' : '';
   if (state.error) error(new Error(state.error));
+  else if (state.status === 'Loading' || running) $('#error').hidden = true;
   const containers = state.containers || [];
   $('#count').textContent = containers.length;
   const signature = JSON.stringify([containers, busy, running]);
