@@ -9,4 +9,4 @@ if ! sha256sum -c "$stamp" >/dev/null 2>&1; then
     sha256sum requirements.txt > "$stamp"
 fi
 python manage.py migrate --noinput
-exec python -m gunicorn app.wsgi:application --bind 0.0.0.0:8000 --workers 1 --timeout 120
+exec python -m gunicorn app.wsgi:application --bind 0.0.0.0:8000 --workers 1 --threads 4 --timeout 120

@@ -12,6 +12,7 @@ DATABASES = {"default": {
     "NAME": os.environ["PGDATABASE"],
     "USER": os.environ["PGUSER"],
     "PASSWORD": os.environ["PGPASSWORD"],
+    "CONN_MAX_AGE": 60,
 }}
 USE_TZ = True
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"

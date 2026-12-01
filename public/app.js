@@ -1,6 +1,7 @@
 import { Terminal } from './vendor/xterm.mjs';
 import { FitAddon } from './vendor/addon-fit.mjs';
 import { ComposeClient, routeGuestRequests } from './client.js';
+import { mountFileViewer } from './file-viewer.js';
 
 const $ = selector => document.querySelector(selector);
 const terminal = new Terminal({ fontSize: 14, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', convertEol: true,
@@ -83,6 +84,7 @@ await run(async () => {
   if (!crossOriginIsolated) throw new Error('Shared CPU memory requires Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp.');
   sessionStorage.removeItem('unkernel-compose-isolation');
   client = new ComposeClient();
+  mountFileViewer(client, $('#files'));
   client.addEventListener('state', ({ data }) => render(data));
   client.addEventListener('output', ({ data }) => terminal.write(data.text));
   client.addEventListener('progress', ({ data }) => { $('#progress').textContent = data.message; });

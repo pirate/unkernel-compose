@@ -42,6 +42,8 @@ services:
       REDIS_URL: redis://redis:6379/0
       PIP_CERT: /etc/ssl/certs/ca-certificates.crt
     command: [sh, /app/start.sh]
+    ports:
+      - "8000:8000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -60,9 +62,19 @@ services:
     working_dir: /app
     volumes:
       - ./node:/app:ro
+      - node:/app/node_modules
+      - npm:/root/.npm
+      - /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro
     environment:
       DJANGO_URL: http://django:8000
-    command: [node, server.mjs]
+      PGHOST: postgres
+      PGDATABASE: compose
+      PGUSER: compose
+      PGPASSWORD: compose
+      REDIS_URL: redis://redis:6379/0
+      NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
+      npm_config_cafile: /etc/ssl/certs/ca-certificates.crt
+    command: [sh, /app/start.sh]
     ports:
       - "3000:3000"
     depends_on:
@@ -75,3 +87,5 @@ volumes:
   redis:
   python:
   pip:
+  node:
+  npm:

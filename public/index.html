@@ -28,6 +28,12 @@
       <section class="panel containers"><div class="panel-head"><h2>Containers <span id="count">0</span></h2><button id="refresh" class="quiet" disabled>Refresh</button></div><div id="containers"><div class="empty"><span class="empty-icon">▤</span><h3>Your containers appear here</h3><p>Start the VM, then run a Compose stack<br>or use <code>docker run</code> in the terminal.</p></div></div></section>
     </div>
     <section class="panel terminal-panel"><div class="panel-head"><h2>Terminal</h2><span>Shared Linux shell</span><button id="clear" class="quiet">Clear</button></div><div id="terminal"></div></section>
+    <section id="files" class="panel files-panel" aria-label="Container files">
+      <div class="panel-head"><h2>Files</h2><span>OPFS · Container volumes</span><button data-file-refresh class="quiet" disabled>Refresh files</button></div>
+      <div class="file-toolbar"><nav data-file-path aria-label="File path"></nav><input data-file-search type="search" aria-label="Filter files" placeholder="Filter files"></div>
+      <div class="file-body"><div data-file-list class="file-list"></div><aside data-file-preview hidden><div class="panel-head"><h2 data-file-title></h2><button data-file-download class="quiet">Download</button><button data-file-close class="quiet" aria-label="Close preview">×</button></div><pre data-file-content></pre></aside></div>
+      <div data-file-status class="file-status" role="status">Start the VM to browse its volumes</div>
+    </section>
     <details class="settings"><summary>Network</summary><label for="wisp">Wisp proxy</label><input id="wisp" type="url" value="wss://tlsnotary.archivebox.io/wisp/"><p>Provides internet access for image pulls and container connections.</p></details>
     <footer><span id="storage">Images and volumes are stored in this browser.</span><a href="https://github.com/pithings/unkernel" target="_blank" rel="noopener">Powered by Unkernel</a></footer>
   </main>

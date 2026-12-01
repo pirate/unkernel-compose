@@ -1,8 +1,9 @@
 import { startDocker } from './docker.js';
-import { BaseDisk, HttpBase, createKernel, loadKernelModule, bundledBoot, openDataDisk, wispBackend } from './vendor/unkernel/web.mjs';
+import { createFilesystem } from './filesystem.js';
+import { BaseDisk, HttpBase, createKernel, loadKernelModule, bundledBoot, openDataDisk, dataDiskInfo, migrateDataDisk, wispBackend } from './vendor/unkernel/web.mjs';
 
 const ports = new Set();
-let vm, shell, booting, releaseLock, queue = Promise.resolve();
+let vm, shell, disk, filesystem, booting, releaseLock, queue = Promise.resolve();
 let state = { status: 'Stopped', cpus: 0, containers: [], project: 'compose', busy: false };
 let transcript = '';
 function broadcast(message) { for (const port of ports) port.postMessage(message); }
@@ -115,9 +116,21 @@ async function boot({ cpus = 4, memoryMiB = 1536, wisp = 'wss://tlsnotary.archiv
       smp: cpus > 1,
       onProgress({ loaded, total }) { broadcast({ type: 'progress', message: `Loading kernel · ${(loaded / 1024 ** 2).toFixed(1)} / ${(total / 1024 ** 2).toFixed(1)} MiB` }); },
     });
-    const data = await openDataDisk({ template: bundledBoot(kernel).datadisk, name: 'unkernel-compose', size: 8 * 1024 ** 3,
+    const saved = await dataDiskInfo({ name: 'unkernel-compose', backend: 'opfs' });
+    const previous = await dataDiskInfo({ name: 'unkernel-compose' });
+    // Move the existing ext4 blocks with Unkernel's migration API. It fences
+    // the old store only after copying, so an interrupted move can be retried
+    // without replacing the user's database or image layers with a fresh disk.
+    if (!saved.complete && previous.complete && !previous.fenced) {
+      update({ status: 'Moving storage to OPFS' });
+      await migrateDataDisk({ name: 'unkernel-compose', onProgress({ done, total }) {
+        broadcast({ type: 'progress', message: `Moving storage to OPFS · ${Math.round(100 * done / Math.max(total, 1))}%` });
+      } });
+    }
+    disk = await openDataDisk({ template: bundledBoot(kernel).datadisk, name: 'unkernel-compose', backend: 'opfs', size: 8 * 1024 ** 3,
       onError(error) { update({ error: `Disk write failed: ${error.message}` }); } });
-    vm = await createKernel({ kernel, distro: new BaseDisk(base), disks: [data], cpus, memoryMiB, net: wispBackend(wisp) });
+    vm = await createKernel({ kernel, distro: new BaseDisk(base), disks: [disk], cpus, memoryMiB, net: wispBackend(wisp) });
+    filesystem = createFilesystem(vm);
     if (vm.stats().cpus !== cpus) throw new Error(`Requested ${cpus} CPUs, but this browser provided ${vm.stats().cpus}. Choose 1 CPU or use a browser with shared WebAssembly memory.`);
     vm.onOutput(bytes => output(new TextDecoder().decode(bytes)));
     update({ status: 'Starting Docker' });
@@ -127,11 +140,11 @@ async function boot({ cpus = 4, memoryMiB = 1536, wisp = 'wss://tlsnotary.archiv
     shell = await vm.spawn('/bin/bash', ['--login'], { user: 'root', cols: 110, rows: 26, env: { PS1: '\\u@unkernel:\\w\\$ ' } });
     const decoder = new TextDecoder();
     shell.output.pipeTo(new WritableStream({ write(bytes) { output(decoder.decode(bytes, { stream: true })); } })).catch(error => output(`\r\n${error.message}\r\n`));
-    update({ status: 'Running', cpus: vm.stats().cpus, memoryMiB, busy: false, error: '' });
+    update({ status: 'Running', cpus: vm.stats().cpus, memoryMiB, storage: 'OPFS', busy: false, error: '' });
     await refresh();
     return state;
   })().catch(error => {
-    vm?.stop(); vm = undefined; shell = undefined; releaseLock?.(); releaseLock = undefined;
+    vm?.stop(); disk?.close(); disk = undefined; vm = undefined; shell = undefined; filesystem = undefined; releaseLock?.(); releaseLock = undefined;
     update({ status: 'Stopped', busy: false, error: error.message });
     throw error;
   }).finally(() => { booting = undefined; });
@@ -140,6 +153,10 @@ async function boot({ cpus = 4, memoryMiB = 1536, wisp = 'wss://tlsnotary.archiv
 
 const methods = {
   boot,
+  async files(params) {
+    if (state.status !== 'Running') throw new Error('Start the VM to browse its files');
+    return filesystem(params);
+  },
   async refresh() { return serial(refresh); },
   async input({ text }) { if (shell) await shell.write(text); },
   async resize({ cols, rows }) { shell?.resize(cols, rows); },
@@ -192,7 +209,7 @@ const methods = {
     return serial(async () => {
       if (booting) await booting;
       if (vm) { await command('/usr/bin/docker', ['stop', ...(state.containers.filter(c => c.State === 'running').map(c => c.ID))]).catch(() => {}); await vm.sync(); vm.stop(); }
-      vm = undefined; shell = undefined; releaseLock?.(); releaseLock = undefined;
+      disk?.close(); disk = undefined; vm = undefined; shell = undefined; filesystem = undefined; releaseLock?.(); releaseLock = undefined;
       update({ status: 'Stopped', cpus: 0, containers: [], busy: false });
     });
   },
