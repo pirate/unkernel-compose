@@ -6,6 +6,8 @@ Run Docker containers and `docker-compose.yml` stacks in a real Linux VM inside 
 
 **[Try it live](https://pirate.github.io/unkernel-compose/)** · [Example stack](examples/docker-compose.yml) · [Unkernel](https://github.com/pithings/unkernel)
 
+![Four containers sharing a four-CPU browser VM](public/screenshots/containers.jpg)
+
 ## Why this is exciting
 
 Browser backends have usually meant assembling browser-specific pieces: PGlite for PostgreSQL, sqlite-wasm for SQL, IndexedDB or OPFS for storage, and custom glue for workers, networking, and sharing state between tabs. Those tools make useful applications possible, but bringing an existing backend over still means adapting it to the browser.
@@ -22,6 +24,7 @@ That means an ordinary Compose stack can become a browser application. PostgreSQ
 2. Click **Start VM**, then **Compose up**.
 3. Open **:3000** on the Node container to view the frontend in another tab.
 4. Click **Make another request**. Django stores a visit in PostgreSQL and increments Redis's counter.
+5. Run the live benchmark to compare **Browser ↔ Node/Django ↔ PostgreSQL/Redis**. Each path reports throughput, p50/p95 browser latency, database time, and HTTP/runtime overhead.
 
 The included [Compose project](examples/) runs four ordinary images:
 
@@ -32,7 +35,15 @@ The included [Compose project](examples/) runs four ordinary images:
 | Django | `python:3.13-slim` | Django + Gunicorn + psycopg + redis-py |
 | Node | `node:22-alpine` | Frontend and HTTP requests to Django |
 
-The first run pulls images and installs the Python dependencies. Images, installed packages, and named volumes remain on the browser's disk for later runs. **Down** removes the stack's containers and network while retaining its volumes.
+The first run pulls images and installs the Python and Node dependencies. Images, installed packages, and named volumes remain on the browser's OPFS-backed disk for later runs. **Down** removes the stack's containers and network while retaining its volumes.
+
+The benchmark performs committed PostgreSQL row updates and Redis `INCR` commands, with warm connections and selectable concurrency. It measures each path for five seconds and divides completed requests by elapsed time, including the final in-flight requests. Django requests go directly to port 8000. PostgreSQL keeps its normal `fsync` and synchronous commit settings; Redis uses AOF persistence.
+
+![Node and Django frontend connected to PostgreSQL and Redis](public/screenshots/frontend.jpg)
+
+The embedded **Files** viewer opens each container's mounted volumes under `data / <container> / <volume>`. Browse directories, filter filenames, preview text or binary files, and download individual files. The viewer reads through Linux so it sees the same filesystem as the running application.
+
+![Browsing the live PostgreSQL volume](public/screenshots/files.jpg)
 
 You can also run the same project with Docker on your computer:
 
@@ -82,7 +93,7 @@ flowchart TD
     K --> R[Redis]
     K --> D[Django]
     K --> N[Node]
-    K --> V[ext4 disk · IndexedDB]
+    K --> V[ext4 disk · OPFS]
     K --> X[Wisp networking relay]
     X --> I[Internet]
 ```
@@ -91,11 +102,11 @@ flowchart TD
 - **One VM:** a named SharedWorker coordinates tabs and serializes their requests. A Web Lock protects the writable disk from simultaneous VM owners.
 - **Multiple CPUs:** the elected tab owns a dedicated worker, which can start Unkernel's CPU workers with shared WebAssembly memory. Chromium's SharedWorker cannot do that itself.
 - **Tab recovery:** closing the owner elects another connected tab and boots the persistent disk again. Containers with restart policies return after that restart. Keep any dashboard or application tab open to keep the runtime available; closing all tabs stops execution.
-- **Persistent storage:** Docker's image layers, project files, and volumes live on an 8 GiB sparse ext4 disk backed by IndexedDB. Browser storage allocation grows with actual writes.
+- **Persistent storage:** Docker's image layers, project files, and volumes live on an 8 GiB sparse ext4 disk backed by Unkernel's OPFS storage. Linux handles permissions, locks, atomic renames, and database journal writes. Existing IndexedDB disks migrate using Unkernel's migration API, retaining their contents. Browser storage allocation grows with actual writes.
 - **Container networking:** Docker provides bridge networks, service DNS, and published ports inside Linux. A service worker forwards browser HTTP requests through the coordinator to the guest.
 - **Internet access:** Wisp transports outbound guest connections over WebSocket. The default ArchiveBox relay and its CA are configured in the image; the Network control accepts another Wisp endpoint. Docker uses Google's public registry mirror for common Docker Hub images.
 
-The guest runs arm64 images. Four virtual CPUs share the device's real CPU time; for explicit one-core affinity use Compose `cpuset: "0"` (then `"1"`, `"2"`, `"3"` on other services). The bundled kernel supports CPU affinity but lacks Docker's CFS quota controls such as `cpus: 1`. Application tabs render server-generated HTML in a sandbox with scripts disabled to protect the VM's control channel. The port preview forwards HTTP; JavaScript frontends can use the client API above, while raw TCP stays accessible to other containers inside Linux.
+The guest runs arm64 images. Four virtual CPUs share the device's real CPU time; for explicit one-core affinity use Compose `cpuset: "0"` (then `"1"`, `"2"`, `"3"` on other services). The bundled kernel supports CPU affinity but lacks Docker's CFS quota controls such as `cpus: 1`. Application tabs render server-generated HTML in a sandbox that blocks container-supplied scripts; the bundled demo runs a host-owned benchmark module. The port preview forwards HTTP; JavaScript frontends can use the client API above, while raw TCP stays accessible to other containers inside Linux.
 
 ## Build and run
 
@@ -114,7 +125,7 @@ Open the URL printed by the development server. It serves the cross-origin isola
 npm test
 ```
 
-The integration check boots the actual four-CPU Unkernel VM, pulls images through Wisp, starts the example Compose stack, requests the Node frontend, checks PostgreSQL and Redis updates, and recreates the stack to check volume persistence.
+The integration check boots the actual four-CPU Unkernel VM, pulls images through Wisp, starts the example Compose stack, exercises all four database paths, browses PostgreSQL's mounted files, and recreates the stack to check volume persistence.
 
 ## Credits
 

@@ -25,19 +25,21 @@ async function example() {
   $('#yaml').value = await response.text(); saveDraft();
 }
 function render(state) {
+  const previousStatus = current.status;
   current = state;
   const running = state.status === 'Running', busy = state.busy;
   $('#status').textContent = state.status;
   $('#status-dot').classList.toggle('running', running);
   $('#resources').textContent = `${state.cpus || 0} ${state.cpus === 1 ? 'CPU' : 'CPUs'}${state.memoryMiB ? ` · ${state.memoryMiB / 1024} GiB` : ''}`;
   $('#tabs').textContent = `${state.tabs} ${state.tabs === 1 ? 'tab' : 'tabs'}`;
+  if (state.storage) $('#storage').textContent = `Images and volumes persist in ${state.storage}.`;
   $('#start').disabled = state.status !== 'Stopped';
   $('#stop').disabled = !running || busy;
   for (const id of ['cpus', 'memory', 'wisp']) $(`#${id}`).disabled = state.status !== 'Stopped';
   for (const button of document.querySelectorAll('[data-compose], #refresh')) button.disabled = !running || busy;
   if (running || state.status === 'Stopped') $('#progress').textContent = busy ? 'Running Docker command…' : '';
   if (state.error) error(new Error(state.error));
-  else if (state.status === 'Loading' || running) $('#error').hidden = true;
+  else if (state.status === 'Loading' || (running && previousStatus !== 'Running')) $('#error').hidden = true;
   const containers = state.containers || [];
   $('#count').textContent = containers.length;
   const signature = JSON.stringify([containers, busy, running]);

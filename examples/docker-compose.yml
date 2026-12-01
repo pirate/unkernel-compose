@@ -61,7 +61,7 @@ services:
     image: node:22-alpine
     working_dir: /app
     volumes:
-      - ./node:/app:ro
+      - ./node:/app
       - node:/app/node_modules
       - npm:/root/.npm
       - /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro
