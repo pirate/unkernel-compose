@@ -117,7 +117,7 @@ await run(async () => {
   window.addEventListener('pagehide', () => client.close());
   window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
   setInterval(() => { if (current.status === 'Running' && !current.busy && !document.hidden) client.call('refresh').catch(error); }, 15000);
-  $('#start').onclick = () => run(async () => { navigator.storage.persist().catch(() => {}); await client.call('boot', { cpus: Number($('#cpus').value), memoryMiB: Number($('#memory').value), wisp: $('#wisp').value }); terminal.focus(); });
+  $('#start').onclick = () => run(async () => { navigator.storage.persist().catch(() => {}); await client.call('boot', { cpus: Number($('#cpus').value), memoryMiB: Number($('#memory').value), wisp: $('#wisp').value }); });
   $('#stop').onclick = () => run(() => client.call('stop'));
   $('#refresh').onclick = () => run(() => client.call('refresh'));
   for (const button of document.querySelectorAll('[data-compose]')) button.onclick = () => run(() => client.call('compose', { yaml: $('#yaml').value, project: $('#project').value, action: button.dataset.compose }));
