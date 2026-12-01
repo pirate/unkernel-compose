@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101418">
+  <title>unkernel-compose</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%23101418'/%3E%3Ctext x='9' y='44' fill='%235ee2a0' font-family='monospace' font-size='34'%3E%3E_%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./vendor/xterm.css">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <header><a class="brand" href="./"><span class="mark">&gt;_</span> unkernel-compose</a><nav><a id="new-tab" href="./" target="_blank" rel="noopener">Open another tab</a><a href="https://github.com/pirate/unkernel-compose" target="_blank" rel="noopener">GitHub</a></nav></header>
+  <main>
+    <div class="intro"><div><h1>One VM. All your containers.</h1><p>Run Docker and Compose in your browser. Share the same Linux machine across tabs.</p></div><span class="badge">Linux · arm64</span></div>
+    <section class="machine" aria-label="Virtual machine">
+      <div class="status"><span id="status-dot"></span><strong id="status">Connecting</strong><span id="resources">0 CPUs</span><span id="tabs">1 tab</span></div>
+      <div class="controls"><label>CPUs<select id="cpus"><option>1</option><option>2</option><option selected>4</option><option>8</option></select></label><label>Memory<select id="memory"><option value="512">512 MiB</option><option value="1024">1 GiB</option><option value="1536" selected>1.5 GiB</option><option value="2048">2 GiB</option><option value="4096">4 GiB</option></select></label><button id="start" class="primary">Start VM</button><button id="stop" disabled>Stop VM</button></div>
+    </section>
+    <div id="progress" role="status" aria-live="polite"></div><div id="error" role="alert" hidden></div>
+    <div class="workspace">
+      <section class="panel compose"><div class="panel-head"><h2>compose.yaml</h2><div><label class="file-button" tabindex="0">Open file<input id="file" type="file" accept=".yaml,.yml,text/yaml" hidden></label><button id="example" class="quiet">Example stack</button></div></div>
+        <div class="project"><label for="project">Project</label><input id="project" value="compose" pattern="[a-z0-9][a-z0-9_-]*" maxlength="63" spellcheck="false"></div>
+        <textarea id="yaml" aria-label="Compose YAML" spellcheck="false" autocapitalize="off"></textarea>
+        <div class="actions"><button data-compose="up" class="primary" disabled>Compose up</button><button data-compose="down" disabled>Down</button><button data-compose="pull" disabled>Pull</button><button data-compose="logs" disabled>Logs</button><button data-compose="config" disabled>Validate</button></div>
+      </section>
+      <section class="panel containers"><div class="panel-head"><h2>Containers <span id="count">0</span></h2><button id="refresh" class="quiet" disabled>Refresh</button></div><div id="containers"><div class="empty"><span class="empty-icon">▤</span><h3>Your containers appear here</h3><p>Start the VM, then run a Compose stack<br>or use <code>docker run</code> in the terminal.</p></div></div></section>
+    </div>
+    <section class="panel terminal-panel"><div class="panel-head"><h2>Terminal</h2><span>Shared Linux shell</span><button id="clear" class="quiet">Clear</button></div><div id="terminal"></div></section>
+    <details class="settings"><summary>Network</summary><label for="wisp">Wisp proxy</label><input id="wisp" type="url" value="wss://tlsnotary.archivebox.io/wisp/"><p>Provides internet access for image pulls and container connections.</p></details>
+    <footer><span id="storage">Images and volumes are stored in this browser.</span><a href="https://github.com/pithings/unkernel" target="_blank" rel="noopener">Powered by Unkernel</a></footer>
+  </main>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

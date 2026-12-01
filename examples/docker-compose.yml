@@ -1,0 +1,73 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: compose
+      POSTGRES_USER: compose
+      POSTGRES_PASSWORD: compose
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U compose]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: [redis-server, --appendonly, "yes"]
+    volumes:
+      - redis:/data
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  django:
+    image: python:3.13-slim
+    working_dir: /app
+    volumes:
+      - ./django:/app:ro
+      - python:/usr/local/lib/python3.13/site-packages
+      - pip:/root/.cache/pip
+      - /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro
+    environment:
+      PGHOST: postgres
+      PGDATABASE: compose
+      PGUSER: compose
+      PGPASSWORD: compose
+      REDIS_URL: redis://redis:6379/0
+      PIP_CERT: /etc/ssl/certs/ca-certificates.crt
+    command: >-
+      sh -c "pip install -r requirements.txt &&
+      python manage.py migrate --noinput &&
+      python -m gunicorn app.wsgi:application --bind 0.0.0.0:8000 --workers 1 --timeout 120"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  node:
+    image: node:22-alpine
+    working_dir: /app
+    volumes:
+      - ./node:/app:ro
+    environment:
+      DJANGO_URL: http://django:8000
+    command: [node, server.mjs]
+    ports:
+      - "3000:3000"
+    depends_on:
+      - django
+    restart: unless-stopped
+
+volumes:
+  postgres:
+  redis:
+  python:
+  pip:

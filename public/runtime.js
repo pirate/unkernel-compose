@@ -1,0 +1,182 @@
+import { BaseDisk, HttpBase, createKernel, loadKernelModule, bundledBoot, openDataDisk, wispBackend } from './vendor/unkernel/web.mjs';
+
+const ports = new Set();
+let vm, shell, booting, releaseLock, queue = Promise.resolve();
+let state = { status: 'Stopped', cpus: 0, containers: [], project: 'compose', busy: false };
+let transcript = '';
+function broadcast(message) { for (const port of ports) port.postMessage(message); }
+function update(values = {}) { Object.assign(state, values); broadcast({ type: 'state', ...state, tabs: ports.size }); }
+function output(text) { transcript = (transcript + text).slice(-128000); broadcast({ type: 'output', text }); }
+function serial(fn) {
+  // Compose mutations from separate tabs must not interleave file replacement
+  // and reconciliation. A rejected command must not poison the next operation.
+  const result = queue.then(fn);
+  queue = result.catch(() => {});
+  return result;
+}
+async function command(file, args, input) {
+  const result = await vm.exec(file, args, { user: 'root', input, timeout: 120000, maxBuffer: 8 * 1024 ** 2 });
+  if (result.exitCode !== 0) throw new Error(result.stderr || result.stdout || `Process exited ${result.exitCode}`);
+  return result.stdout;
+}
+async function docker(args) {
+  const process = await vm.spawn('/usr/bin/docker', args, { user: 'root', pty: false, env: { DOCKER_CLI_HINTS: 'false', COMPOSE_ANSI: 'never' } });
+  const decoder = () => {
+    const d = new TextDecoder();
+    return new WritableStream({ write(bytes) { output(d.decode(bytes, { stream: true })); } });
+  };
+  await process.stdin.close();
+  await Promise.all([process.stdout.pipeTo(decoder()), process.stderr.pipeTo(decoder())]);
+  const result = await process.ended;
+  if (result.code !== 0) throw new Error(`docker ${args[0]} exited ${result.code ?? result.signal}`);
+}
+async function refresh() {
+  if (!vm || state.status !== 'Running') return;
+  const lines = await command('/usr/bin/docker', ['ps', '-a', '--format', '{{json .}}']);
+  const containers = lines.trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+  update({ containers, cpus: vm.stats().cpus });
+  return containers;
+}
+async function boot({ cpus = 4, memoryMiB = 1536, wisp = 'wss://tlsnotary.archivebox.io/wisp/' } = {}) {
+  if (booting) return booting;
+  if (vm) return state;
+  if (![1, 2, 4, 8].includes(cpus) || ![512, 1024, 1536, 2048, 4096].includes(memoryMiB)) throw new Error('Invalid VM size');
+  if (!/^wss:\/\//.test(wisp)) throw new Error('Use a wss:// Wisp URL');
+  booting = (async () => {
+    update({ status: 'Loading', busy: true });
+    // SharedWorker identity changes across deployments. Hold this origin-wide
+    // lock for the VM lifetime so two versions never write the same ext4 disk.
+    await new Promise((resolve, reject) => {
+      navigator.locks.request('unkernel-compose-disk', { ifAvailable: true }, async lock => {
+        if (!lock) { reject(new Error('The VM is open in another app version. Close its tabs, then retry.')); return; }
+        await new Promise(release => { releaseLock = release; resolve(); });
+      }).catch(reject);
+    });
+    const response = await fetch('./image.json');
+    if (!response.ok) throw new Error(`Image metadata: HTTP ${response.status}`);
+    const image = await response.json(), parts = new Map();
+    let diskBytes = 0;
+    const base = {
+      size: image.size, identity: `sha256:${image.sha256}`,
+      async read(offset, length) {
+        const bytes = new Uint8Array(length);
+        for (let copied = 0; copied < length;) {
+          const index = Math.floor((offset + copied) / image.partSize);
+          if (!parts.has(index)) parts.set(index, HttpBase.open(new URL(`./docker-${image.sha256}.erofs.${index}`, import.meta.url).href, { strict: true, prefetch: false }));
+          const part = await parts.get(index);
+          if (part.size !== Math.min(image.partSize, image.size - index * image.partSize)) throw new Error('Incomplete base image');
+          const local = (offset + copied) % image.partSize;
+          const count = Math.min(length - copied, part.size - local);
+          bytes.set(await part.read(local, count), copied);
+          copied += count;
+        }
+        diskBytes += length;
+        broadcast({ type: 'progress', message: `Streaming base image · ${(diskBytes / 1024 ** 2).toFixed(1)} MiB read` });
+        return bytes;
+      },
+    };
+    const kernel = await loadKernelModule(new URL('./vendor/unkernel/unkernel.wasm', import.meta.url), {
+      smp: cpus > 1,
+      onProgress({ loaded, total }) { broadcast({ type: 'progress', message: `Loading kernel · ${(loaded / 1024 ** 2).toFixed(1)} / ${(total / 1024 ** 2).toFixed(1)} MiB` }); },
+    });
+    const data = await openDataDisk({ template: bundledBoot(kernel).datadisk, name: 'unkernel-compose', size: 8 * 1024 ** 3,
+      onError(error) { update({ error: `Disk write failed: ${error.message}` }); } });
+    vm = await createKernel({ kernel, distro: new BaseDisk(base), disks: [data], cpus, memoryMiB, net: wispBackend(wisp) });
+    vm.onOutput(bytes => output(new TextDecoder().decode(bytes)));
+    update({ status: 'Starting Docker' });
+    output(await command('/usr/local/bin/docker', ['info']));
+    output(await command('/usr/bin/docker', ['compose', 'version']));
+    await command('/bin/mkdir', ['-p', '/root/compose']);
+    shell = await vm.spawn('/bin/bash', ['--login'], { user: 'root', cols: 110, rows: 26, env: { PS1: '\\u@unkernel:\\w\\$ ' } });
+    const decoder = new TextDecoder();
+    shell.output.pipeTo(new WritableStream({ write(bytes) { output(decoder.decode(bytes, { stream: true })); } })).catch(error => output(`\r\n${error.message}\r\n`));
+    update({ status: 'Running', cpus: vm.stats().cpus, memoryMiB, busy: false, error: '' });
+    await refresh();
+    return state;
+  })().catch(error => {
+    vm?.stop(); vm = undefined; shell = undefined; releaseLock?.(); releaseLock = undefined;
+    update({ status: 'Stopped', busy: false, error: error.message });
+    throw error;
+  }).finally(() => { booting = undefined; });
+  return booting;
+}
+
+const methods = {
+  boot,
+  async refresh() { return serial(refresh); },
+  async input({ text }) { if (shell) await shell.write(text); },
+  async resize({ cols, rows }) { shell?.resize(cols, rows); },
+  async compose({ yaml, action = 'up', project = 'compose' }) {
+    if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(project)) throw new Error('Use lowercase letters, digits, hyphens or underscores for the project name');
+    if (!['up', 'down', 'pull', 'logs', 'config'].includes(action)) throw new Error('Invalid Compose action');
+    if (typeof yaml !== 'string' || yaml.length > 1024 * 1024) throw new Error('Compose file exceeds 1 MiB');
+    return serial(async () => {
+      if (state.status !== 'Running') throw new Error('Start the VM first');
+      update({ busy: true, project });
+      try {
+        // Pass YAML on stdin, never interpolate it into a shell command. Each
+        // project gets a stable directory so relative paths and volumes persist.
+        const directory = `/root/compose/${project}`;
+        await command('/bin/mkdir', ['-p', directory]);
+        // Ship the normal bind-mounted example project alongside its Compose
+        // file. Keep guest edits intact when the same stack is reconciled again.
+        const exampleFiles = await fetch('./examples.json').then(response => {
+          if (!response.ok) throw new Error(`Example files: HTTP ${response.status}`);
+          return response.json();
+        });
+        for (const [path, contents] of Object.entries(exampleFiles)) {
+          if (!/^[a-zA-Z0-9_./-]+$/.test(path) || path.split('/').includes('..')) throw new Error('Invalid example path');
+          const target = `${directory}/${path}`;
+          const exists = await vm.exec('/usr/bin/test', ['-e', target], { user: 'root' });
+          if (exists.exitCode === 0) continue;
+          await command('/bin/mkdir', ['-p', target.slice(0, target.lastIndexOf('/'))]);
+          await command('/usr/bin/tee', [target], contents);
+        }
+        await command('/usr/bin/tee', [`${directory}/compose.yaml`], yaml);
+        const args = ['compose', '--project-directory', directory, '-p', project, '-f', `${directory}/compose.yaml`];
+        await command('/usr/bin/docker', [...args, 'config', '-q']);
+        output(`\r\n$ docker compose -p ${project} ${action}\r\n`);
+        await docker([...args, action, ...(action === 'up' ? ['-d', '--remove-orphans'] : action === 'logs' ? ['--tail', '100', '--no-color'] : [])]);
+        await vm.sync();
+        await refresh();
+      } finally { update({ busy: false }); }
+    });
+  },
+  async container({ id, action }) {
+    if (!/^[a-f0-9]{12,64}$/.test(id) || !['start', 'stop', 'restart', 'logs'].includes(action)) throw new Error('Invalid container action');
+    return serial(async () => {
+      if (state.status !== 'Running') throw new Error('Start the VM first');
+      update({ busy: true });
+      try { await docker([action, ...(action === 'logs' ? ['--tail', '100'] : []), id]); await vm.sync(); await refresh(); }
+      finally { update({ busy: false }); }
+    });
+  },
+  async stop() {
+    return serial(async () => {
+      if (booting) await booting;
+      if (vm) { await command('/usr/bin/docker', ['stop', ...(state.containers.filter(c => c.State === 'running').map(c => c.ID))]).catch(() => {}); await vm.sync(); vm.stop(); }
+      vm = undefined; shell = undefined; releaseLock?.(); releaseLock = undefined;
+      update({ status: 'Stopped', cpus: 0, containers: [], busy: false });
+    });
+  },
+  async fetch({ port, path = '/', method = 'GET', headers = [], body }) {
+    if (!vm || state.status !== 'Running') throw new Error('Start the VM first');
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || !path.startsWith('/')) throw new Error('Invalid guest address');
+    const response = await vm.fetch(`http://127.0.0.1:${port}${path}`, { method, headers, body, signal: AbortSignal.timeout(60000) });
+    return { status: response.status, statusText: response.statusText, headers: [...response.headers], body: await response.arrayBuffer() };
+  },
+};
+self.onconnect = ({ ports: [port] }) => {
+  ports.add(port);
+  port.postMessage({ type: 'output', text: transcript });
+  update();
+  port.onmessage = async ({ data }) => {
+    if (data.method === 'disconnect') { ports.delete(port); port.close(); update(); return; }
+    try {
+      if (!Object.hasOwn(methods, data.method)) throw new Error('Unknown operation');
+      const result = await methods[data.method](data.params || {});
+      port.postMessage({ id: data.id, result });
+    } catch (error) { port.postMessage({ id: data.id, error: error.message }); }
+  };
+  port.start();
+};
