@@ -21,10 +21,14 @@ async function guestFetch(event, match) {
   client.postMessage(message, [channel.port2, ...(body ? [body] : [])]);
   try {
     const result = await reply, headers = new Headers(result.headers);
-    // Container HTML is untrusted application content. Its scripts must not
-    // gain this origin's Docker control channel, cookies or persistent disk.
-    headers.set('Content-Security-Policy', "sandbox allow-scripts allow-forms allow-downloads");
-    headers.set('Cross-Origin-Resource-Policy', 'same-origin');
+    // Service workers cannot intercept opaque-origin iframe navigations. Keep
+    // the URL origin for routing, but disable scripts so container HTML cannot
+    // reach the dashboard's Docker control channel or browser storage.
+    headers.set('Content-Security-Policy', "sandbox allow-same-origin allow-forms allow-downloads; script-src 'none'");
+    headers.set('Cross-Origin-Embedder-Policy', 'require-corp');
+    // A sandboxed frame has an opaque origin, even when its URL is local.
+    // CORP must allow that embedding; CSP still isolates its scripts/storage.
+    headers.set('Cross-Origin-Resource-Policy', 'cross-origin');
     headers.delete('set-cookie'); headers.delete('content-length');
     return new Response(request.method === 'HEAD' || [204, 205, 304].includes(result.status) ? null : result.body, { status: result.status, statusText: result.statusText, headers });
   } catch (error) { return new Response(error.message, { status: 502 }); }

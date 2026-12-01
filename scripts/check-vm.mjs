@@ -58,6 +58,8 @@ try {
     try { const response = await vm.fetch('http://127.0.0.1:3000/api/'); if (response.ok) { persisted = await response.json(); break; } } catch {}
     await new Promise(resolve => setTimeout(resolve, 1000));
   }
+  if (!persisted) await sh('cd /root/compose && docker compose logs --tail 60');
+  assert.ok(persisted, 'Recreated stack must become ready');
   assert.ok(persisted.visits > second.visits, 'PostgreSQL volume survives Compose down/up');
   assert.ok(persisted.requests > second.requests, 'Redis AOF survives Compose down/up');
 } finally { vm.stop(); base.close(); }

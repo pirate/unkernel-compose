@@ -30,7 +30,7 @@ function connectRuntime(port) {
     if (data.type === 'state') {
       state = data;
       if (data.status === 'Running') running = true;
-      if (data.status === 'Stopped') running = false;
+      if (data.status === 'Stopped' && data.error) running = false;
       publish();
     } else {
       if (data.type === 'output') transcript = (transcript + data.text).slice(-128000);
@@ -54,7 +54,7 @@ self.onconnect = ({ ports: [port] }) => {
       return;
     }
     if (!clients.has(port) || !runtime) { port.postMessage({ id: data.id, error: 'Connecting to the VM. Try again in a moment.' }); return; }
-    if (data.method === 'boot') bootOptions = data.params;
+    if (data.method === 'boot') { bootOptions = data.params; running = true; }
     if (data.method === 'stop') running = false;
     pending.set(data.id, port);
     runtime.postMessage(data);

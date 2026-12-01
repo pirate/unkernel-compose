@@ -45,7 +45,6 @@ async function boot({ cpus = 4, memoryMiB = 1536, wisp = 'wss://tlsnotary.archiv
   if (!/^wss:\/\//.test(wisp)) throw new Error('Use a wss:// Wisp URL');
   booting = (async () => {
     update({ status: 'Loading', busy: true });
-    output(`Runtime: isolated=${self.crossOriginIsolated}, SharedArrayBuffer=${typeof SharedArrayBuffer}, Worker=${typeof Worker}\r\n`);
     // Hold an origin-wide lock for the VM lifetime so owner changes and old
     // deployments never write the same ext4 disk. A closing worker may need a
     // moment to release it, so a replacement waits instead of racing recovery.
@@ -57,7 +56,7 @@ async function boot({ cpus = 4, memoryMiB = 1536, wisp = 'wss://tlsnotary.archiv
     const response = await fetch('./image.json');
     if (!response.ok) throw new Error(`Image metadata: HTTP ${response.status}`);
     const image = await response.json(), parts = new Map();
-    let diskBytes = 0;
+    let diskBytes = 0, lastProgress = 0;
     const base = {
       size: image.size, identity: `sha256:${image.sha256}`,
       async read(offset, length) {
@@ -73,7 +72,10 @@ async function boot({ cpus = 4, memoryMiB = 1536, wisp = 'wss://tlsnotary.archiv
           copied += count;
         }
         diskBytes += length;
-        broadcast({ type: 'progress', message: `Streaming base image · ${(diskBytes / 1024 ** 2).toFixed(1)} MiB read` });
+        if (performance.now() - lastProgress > 200) {
+          broadcast({ type: 'progress', message: `Streaming base image · ${(diskBytes / 1024 ** 2).toFixed(1)} MiB read` });
+          lastProgress = performance.now();
+        }
         return bytes;
       },
     };

@@ -28,7 +28,7 @@ function render(state) {
   const running = state.status === 'Running', busy = state.busy;
   $('#status').textContent = state.status;
   $('#status-dot').classList.toggle('running', running);
-  $('#resources').textContent = `${state.cpus || 0} CPUs${state.memoryMiB ? ` · ${state.memoryMiB / 1024} GiB` : ''}`;
+  $('#resources').textContent = `${state.cpus || 0} ${state.cpus === 1 ? 'CPU' : 'CPUs'}${state.memoryMiB ? ` · ${state.memoryMiB / 1024} GiB` : ''}`;
   $('#tabs').textContent = `${state.tabs} ${state.tabs === 1 ? 'tab' : 'tabs'}`;
   $('#start').disabled = state.status !== 'Stopped';
   $('#stop').disabled = !running || busy;
@@ -87,7 +87,7 @@ await run(async () => {
   client.addEventListener('progress', ({ data }) => { $('#progress').textContent = data.message; });
   client.addEventListener('error', ({ data }) => error(new Error(data.message)));
   terminal.onData(text => { if (current.status === 'Running') run(() => client.call('input', { text })); });
-  new ResizeObserver(() => { fit.fit(); if (client) client.call('resize', { cols: terminal.cols, rows: terminal.rows }).catch(error); }).observe($('#terminal'));
+  new ResizeObserver(() => { fit.fit(); if (current.status === 'Running') client.call('resize', { cols: terminal.cols, rows: terminal.rows }).catch(error); }).observe($('#terminal'));
   // A service worker cannot own a long-lived VM. It forwards fetch events
   // through any living app tab to the SharedWorker that owns this one machine.
   routeGuestRequests(client);
