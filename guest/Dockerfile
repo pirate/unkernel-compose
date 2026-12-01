@@ -6,6 +6,7 @@ RUN fsck.erofs --extract=/rootfs /tmp/debian.erofs
 FROM scratch AS guest
 COPY --from=tools /rootfs/ /
 COPY guest/archivebox-proxy-ca.crt /usr/local/share/ca-certificates/archivebox-proxy.crt
+COPY guest/daemon.json /etc/docker/daemon.json
 ENV DEBIAN_FRONTEND=noninteractive
 # Use upstream's Docker/crun wrapper: it accounts for Unkernel's cgroup
 # support and puts overlay2 on the data disk rather than nesting overlays.

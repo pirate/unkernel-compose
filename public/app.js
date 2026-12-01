@@ -1,6 +1,6 @@
 import { Terminal } from './vendor/xterm.mjs';
 import { FitAddon } from './vendor/addon-fit.mjs';
-import { ComposeClient } from './client.js';
+import { ComposeClient, routeGuestRequests } from './client.js';
 
 const $ = selector => document.querySelector(selector);
 const terminal = new Terminal({ fontSize: 14, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', convertEol: true,
@@ -60,7 +60,7 @@ function render(state) {
     }
     for (const port of new Set([...container.Ports.matchAll(/:(\d+)->/g)].map(match => match[1]))) {
       const link = document.createElement('a'); link.className = 'port'; link.textContent = `:${port}`;
-      link.href = `./proxy/${port}/`; link.target = '_blank'; link.rel = 'noopener'; actions.append(link);
+      link.href = `./view.html?port=${port}`; link.target = '_blank'; link.rel = 'noopener'; actions.append(link);
     }
     card.append(top, image, detail, actions); return card;
   }));
@@ -90,10 +90,7 @@ await run(async () => {
   new ResizeObserver(() => { fit.fit(); if (client) client.call('resize', { cols: terminal.cols, rows: terminal.rows }).catch(error); }).observe($('#terminal'));
   // A service worker cannot own a long-lived VM. It forwards fetch events
   // through any living app tab to the SharedWorker that owns this one machine.
-  navigator.serviceWorker.addEventListener('message', ({ data, ports }) => {
-    if (data.type !== 'guest-fetch' || !ports[0]) return;
-    client.call('fetch', data.params, 65000).then(result => ports[0].postMessage({ result }, [result.body]), err => ports[0].postMessage({ error: err.message }));
-  });
+  routeGuestRequests(client);
   window.addEventListener('pagehide', () => client.close());
   window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
   setInterval(() => { if (current.status === 'Running' && !current.busy && !document.hidden) client.call('refresh').catch(error); }, 15000);

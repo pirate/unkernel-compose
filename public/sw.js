@@ -40,6 +40,7 @@ self.addEventListener('fetch', event => {
     const response = await fetch(event.request);
     if (response.status === 0) return response;
     const headers = new Headers(response.headers);
+    headers.set('Document-Isolation-Policy', 'isolate-and-require-corp');
     headers.set('Cross-Origin-Opener-Policy', 'same-origin');
     headers.set('Cross-Origin-Embedder-Policy', 'require-corp');
     headers.set('Cross-Origin-Resource-Policy', 'same-origin');

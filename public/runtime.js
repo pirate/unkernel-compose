@@ -1,3 +1,4 @@
+import { startDocker } from './docker.js';
 import { BaseDisk, HttpBase, createKernel, loadKernelModule, bundledBoot, openDataDisk, wispBackend } from './vendor/unkernel/web.mjs';
 
 const ports = new Set();
@@ -44,11 +45,12 @@ async function boot({ cpus = 4, memoryMiB = 1536, wisp = 'wss://tlsnotary.archiv
   if (!/^wss:\/\//.test(wisp)) throw new Error('Use a wss:// Wisp URL');
   booting = (async () => {
     update({ status: 'Loading', busy: true });
-    // SharedWorker identity changes across deployments. Hold this origin-wide
-    // lock for the VM lifetime so two versions never write the same ext4 disk.
+    output(`Runtime: isolated=${self.crossOriginIsolated}, SharedArrayBuffer=${typeof SharedArrayBuffer}, Worker=${typeof Worker}\r\n`);
+    // Hold an origin-wide lock for the VM lifetime so owner changes and old
+    // deployments never write the same ext4 disk. A closing worker may need a
+    // moment to release it, so a replacement waits instead of racing recovery.
     await new Promise((resolve, reject) => {
-      navigator.locks.request('unkernel-compose-disk', { ifAvailable: true }, async lock => {
-        if (!lock) { reject(new Error('The VM is open in another app version. Close its tabs, then retry.')); return; }
+      navigator.locks.request('unkernel-compose-disk', { signal: AbortSignal.timeout(15000) }, async lock => {
         await new Promise(release => { releaseLock = release; resolve(); });
       }).catch(reject);
     });
@@ -82,9 +84,10 @@ async function boot({ cpus = 4, memoryMiB = 1536, wisp = 'wss://tlsnotary.archiv
     const data = await openDataDisk({ template: bundledBoot(kernel).datadisk, name: 'unkernel-compose', size: 8 * 1024 ** 3,
       onError(error) { update({ error: `Disk write failed: ${error.message}` }); } });
     vm = await createKernel({ kernel, distro: new BaseDisk(base), disks: [data], cpus, memoryMiB, net: wispBackend(wisp) });
+    if (vm.stats().cpus !== cpus) throw new Error(`Requested ${cpus} CPUs, but this browser provided ${vm.stats().cpus}. Choose 1 CPU or use a browser with shared WebAssembly memory.`);
     vm.onOutput(bytes => output(new TextDecoder().decode(bytes)));
     update({ status: 'Starting Docker' });
-    output(await command('/usr/local/bin/docker', ['info']));
+    await startDocker(vm, output);
     output(await command('/usr/bin/docker', ['compose', 'version']));
     await command('/bin/mkdir', ['-p', '/root/compose']);
     shell = await vm.spawn('/bin/bash', ['--login'], { user: 'root', cols: 110, rows: 26, env: { PS1: '\\u@unkernel:\\w\\$ ' } });
@@ -166,7 +169,8 @@ const methods = {
     return { status: response.status, statusText: response.statusText, headers: [...response.headers], body: await response.arrayBuffer() };
   },
 };
-self.onconnect = ({ ports: [port] }) => {
+self.onmessage = ({ ports: [port] }) => {
+  if (!port) return;
   ports.add(port);
   port.postMessage({ type: 'output', text: transcript });
   update();

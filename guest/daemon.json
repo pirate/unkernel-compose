@@ -1,0 +1,10 @@
+{
+  "registry-mirrors": ["https://mirror.gcr.io"],
+  "data-root": "/data/distros/debian/docker",
+  "ip6tables": false,
+  "default-cgroupns-mode": "host",
+  "default-runtime": "kw-crun",
+  "runtimes": {
+    "kw-crun": { "path": "/usr/local/libexec/kw-docker-runtime" }
+  }
+}

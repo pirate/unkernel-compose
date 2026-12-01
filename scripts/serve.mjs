@@ -12,7 +12,7 @@ createServer(async (request, response) => {
     const file = path === root || request.url.split('?')[0].endsWith('/') ? resolve(path, 'index.html') : path;
     const info = await stat(file);
     if (!info.isFile()) { response.writeHead(404).end(); return; }
-    const headers = { 'Content-Type': types[extname(file)] || 'application/octet-stream', 'Accept-Ranges': 'bytes', 'ETag': `"${info.size}-${info.mtimeMs}"`, 'Cache-Control': 'no-cache', 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp', 'Cross-Origin-Resource-Policy': 'same-origin' };
+    const headers = { 'Content-Type': types[extname(file)] || 'application/octet-stream', 'Accept-Ranges': 'bytes', 'ETag': `"${info.size}-${info.mtimeMs}"`, 'Cache-Control': 'no-cache', 'Document-Isolation-Policy': 'isolate-and-require-corp', 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp', 'Cross-Origin-Resource-Policy': 'same-origin' };
     const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers.range || '');
     let start = 0, end = info.size - 1, status = 200;
     if (range) {
