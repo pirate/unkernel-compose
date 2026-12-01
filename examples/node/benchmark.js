@@ -57,13 +57,14 @@ async function run() {
   let failed = false;
   try {
     for (const row of rows) {
-      status.textContent = `Measuring ${row.querySelector('.route').textContent} · ${concurrency} concurrent requests`;
+      for (const cell of row.querySelectorAll('[data-rate], [data-latency], [data-db], [data-overhead]')) cell.textContent = '—';
+      status.textContent = `Measuring ${row.querySelector('.route').textContent} · ${concurrency} concurrent ${concurrency === 1 ? 'request' : 'requests'}`;
       try { await measure(row, concurrency); }
       catch (error) { row.querySelector('[data-rate]').textContent = error.message; failed = true; }
       finally { row.classList.remove('running'); }
       if (document.hidden) break;
     }
-    status.textContent = document.hidden ? 'Paused · Keep this tab visible and run again' : `${failed ? 'Finished with errors' : 'Measured'} at ${new Date().toLocaleTimeString()} · ${concurrency} concurrent requests`;
+    status.textContent = document.hidden ? 'Paused · Keep this tab visible and run again' : `${failed ? 'Finished with errors' : 'Measured'} at ${new Date().toLocaleTimeString()} · ${concurrency} concurrent ${concurrency === 1 ? 'request' : 'requests'}`;
   } finally { running = false; button.disabled = false; select.disabled = false; }
 }
 button?.addEventListener('click', run);

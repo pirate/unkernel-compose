@@ -137,6 +137,17 @@ async function boot({ cpus = 4, memoryMiB = 1536, wisp = 'wss://tlsnotary.archiv
     await startDocker(vm, output);
     output(await command('/usr/bin/docker', ['compose', 'version']));
     await command('/bin/mkdir', ['-p', '/root/compose']);
+    // A graceful VM stop uses docker stop to flush database journals. Docker's
+    // unless-stopped policy remembers that as a manual stop, so restore only
+    // the containers that were running when the user stopped the whole VM.
+    const suspended = await vm.exec('/bin/cat', ['/root/compose/.running-container-ids'], { user: 'root' });
+    if (suspended.exitCode === 0) {
+      const ids = suspended.stdout.trim().split(/\s+/).filter(Boolean);
+      if (ids.some(id => !/^[a-f0-9]{12,64}$/.test(id))) throw new Error('Invalid saved container IDs');
+      if (ids.length) await command('/usr/bin/docker', ['start', ...ids]);
+      await command('/bin/rm', ['/root/compose/.running-container-ids']);
+      await vm.sync();
+    }
     shell = await vm.spawn('/bin/bash', ['--login'], { user: 'root', cols: 110, rows: 26, env: { PS1: '\\u@unkernel:\\w\\$ ' } });
     const decoder = new TextDecoder();
     shell.output.pipeTo(new WritableStream({ write(bytes) { output(decoder.decode(bytes, { stream: true })); } })).catch(error => output(`\r\n${error.message}\r\n`));
@@ -208,7 +219,16 @@ const methods = {
   async stop() {
     return serial(async () => {
       if (booting) await booting;
-      if (vm) { await command('/usr/bin/docker', ['stop', ...(state.containers.filter(c => c.State === 'running').map(c => c.ID))]).catch(() => {}); await vm.sync(); vm.stop(); }
+      if (vm) {
+        // Query Docker rather than the periodically refreshed UI: containers
+        // may also have been started or stopped from the Linux terminal.
+        const ids = (await command('/usr/bin/docker', ['ps', '-q'])).trim().split(/\s+/).filter(Boolean);
+        await command('/usr/bin/tee', ['/root/compose/.running-container-ids'], ids.join('\n'));
+        await vm.sync();
+        if (ids.length) await command('/usr/bin/docker', ['stop', ...ids]);
+        await vm.sync();
+        vm.stop();
+      }
       disk?.close(); disk = undefined; vm = undefined; shell = undefined; filesystem = undefined; releaseLock?.(); releaseLock = undefined;
       update({ status: 'Stopped', cpus: 0, containers: [], busy: false });
     });
