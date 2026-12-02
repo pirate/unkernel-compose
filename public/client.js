@@ -48,9 +48,17 @@ export class ComposeClient extends EventTarget {
 
 export function routeGuestRequests(client) {
   const handler = ({ data, ports }) => {
+    if (data.type === 'guest-connect' && ports[0]) { client.port.postMessage({ method: 'guest-connect' }, [ports[0]]); return; }
     if (data.type !== 'guest-fetch' || !ports[0]) return;
     client.call('fetch', data.params, 65000).then(result => ports[0].postMessage({ result }, [result.body]), error => ports[0].postMessage({ error: error.message }));
   };
   navigator.serviceWorker.addEventListener('message', handler);
-  return () => navigator.serviceWorker.removeEventListener('message', handler);
+  const reset = ({ data }) => {
+    if (['Stopped', 'Loading', 'Reconnecting'].includes(data.status)) navigator.serviceWorker.controller?.postMessage({ type: 'guest-reset' });
+  };
+  client.addEventListener('state', reset);
+  return () => {
+    navigator.serviceWorker.removeEventListener('message', handler);
+    client.removeEventListener('state', reset);
+  };
 }

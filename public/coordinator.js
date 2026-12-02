@@ -54,6 +54,7 @@ self.onconnect = ({ ports: [port] }) => {
       return;
     }
     if (!clients.has(port) || !runtime) { port.postMessage({ id: data.id, error: 'Connecting to the VM. Try again in a moment.' }); return; }
+    if (data.method === 'guest-connect' && ports[0]) { runtime.postMessage({ type: 'guest-connect' }, [ports[0]]); return; }
     if (data.method === 'boot') { bootOptions = data.params; running = true; }
     if (data.method === 'stop') running = false;
     pending.set(data.id, port);

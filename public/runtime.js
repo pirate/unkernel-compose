@@ -227,7 +227,7 @@ const methods = {
         await vm.sync();
         if (ids.length) await command('/usr/bin/docker', ['stop', ...ids]);
         await vm.sync();
-        vm.stop();
+        await vm.stop();
       }
       disk?.close(); disk = undefined; vm = undefined; shell = undefined; filesystem = undefined; releaseLock?.(); releaseLock = undefined;
       update({ status: 'Stopped', cpus: 0, containers: [], busy: false });
@@ -245,7 +245,8 @@ self.onmessage = ({ ports: [port] }) => {
   ports.add(port);
   port.postMessage({ type: 'output', text: transcript });
   update();
-  port.onmessage = async ({ data }) => {
+  port.onmessage = async ({ data, ports: transferred }) => {
+    if (data.type === 'guest-connect' && transferred[0]) { connectGuest(transferred[0]); return; }
     if (data.method === 'disconnect') { ports.delete(port); port.close(); update(); return; }
     try {
       if (!Object.hasOwn(methods, data.method)) throw new Error('Unknown operation');
@@ -255,3 +256,17 @@ self.onmessage = ({ ports: [port] }) => {
   };
   port.start();
 };
+
+// This channel serves HTTP only. Guest pages cannot acquire the coordinator's
+// terminal, Compose or filesystem operations through the proxy connection.
+function connectGuest(port) {
+  port.onmessage = async ({ data }) => {
+    if (data.method === 'disconnect') { port.close(); return; }
+    if (data.method !== 'fetch') return;
+    try {
+      const result = await methods.fetch(data.params);
+      port.postMessage({ id: data.id, result }, [result.body]);
+    } catch (error) { port.postMessage({ id: data.id, error: error.message }); }
+  };
+  port.postMessage({ type: 'ready' });
+}

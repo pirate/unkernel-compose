@@ -1,0 +1,553 @@
+diff --git a/js/core/http.ts b/js/core/http.ts
+index 80543ab..f56d2ad 100644
+--- a/js/core/http.ts
++++ b/js/core/http.ts
+@@ -1,20 +1,21 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+ // HTTP/1.1 into the guest: fetchOver(connect, input, init) sends one
+ // request over a byte stream to a server on the guest's 127.0.0.1:<port>
+ // and returns a real Response whose body streams. It knows nothing about
+ // the transport: `connect` gives a pair of web streams (vm.connect(port),
+ // kwtty splicing a guest TCP connection with vsock, in the SDK).
+ //
+-// One connection per request (`Connection: close`), no redirects followed,
+-// no keep-alive, no TLS. The URL's host goes only into the Host header; the
++// Without a pool, one connection per request (`Connection: close`). A
++// VM-owned pool reuses fully consumed HTTP/1.1 connections. No redirects or
++// TLS. The URL's host goes only into the Host header; the
+ // connection always goes to the guest's loopback port. A body of known
+ // length goes with Content-Length, a stream body chunked. The host never
+ // half-closes before the response is in, since the far side may take EOF
+ // as the end of the connection. The response body is pulled from the
+ // connection only as the consumer reads it, so vsock credit follows the
+ // reader.
+ 
+ /** A byte stream to a server in the guest. */
+ export interface ByteDuplex {
+ 	readable: ReadableStream<Uint8Array>;
+@@ -116,37 +117,38 @@ export class Input {
+ 				const end = line.length >= 2 && line[line.length - 2] === 13 ? line.length - 2 : line.length - 1;
+ 				return latin1(line.subarray(0, end));
+ 			}
+ 			from = this.#buf.length;
+ 			if (!(await this.more())) return null;
+ 		}
+ 	}
+ }
+ 
+ export interface Head {
++	version?: string;
+ 	status: number;
+ 	statusText: string;
+ 	headers: Array<[string, string]>;
+ }
+ 
+ /** One response head: status line and header lines. */
+ /** A status line and header block (names lowercased); throws on a malformed or oversized one. */
+ export async function readHead(input: Input): Promise<Head> {
+ 	const left = () => HTTP_MAX_HEADER_BYTES - input.lineBytes;
+ 	let line = await input.readLine(left());
+ 	while (line === "") line = await input.readLine(left()); // stray CRLFs before a status line
+ 	if (line === null) throw new TypeError("fetchOver: the connection closed before a response");
+ 	const m = /^HTTP\/1\.[01] ([1-9]\d\d)(?: (.*))?$/.exec(line);
+ 	if (!m) throw malformed(`status line ${JSON.stringify(line.slice(0, 80))}`);
+ 	const status = Number(m[1]);
+ 	const reason = m[2] ?? "";
+-	const head: Head = { status, statusText: REASON.test(reason) ? reason : "", headers: [] };
++	const head: Head = { version: line.slice(0, 8), status, statusText: REASON.test(reason) ? reason : "", headers: [] };
+ 	for (;;) {
+ 		line = await input.readLine(left());
+ 		if (line === null) throw new TypeError("fetchOver: the connection closed inside the response headers");
+ 		if (line === "") return head;
+ 		const colon = line.indexOf(":");
+ 		const name = colon > 0 ? line.slice(0, colon) : "";
+ 		if (!TOKEN.test(name)) throw malformed(`header line ${JSON.stringify(line.slice(0, 80))}`);
+ 		head.headers.push([name.toLowerCase(), line.slice(colon + 1).replace(/^[\t ]+|[\t ]+$/g, "")]);
+ 	}
+ }
+@@ -172,29 +174,98 @@ function framing(method: string, status: number, headers: Array<[string, string]
+ 		if (!cl.every((v) => /^\d{1,15}$/.test(v) && v === cl[0])) throw malformed(`Content-Length ${JSON.stringify(cl.join(", "))}`);
+ 		return { kind: "length", length: Number(cl[0]) };
+ 	}
+ 	return { kind: "eof" };
+ }
+ 
+ function signalReason(signal: AbortSignal): unknown {
+ 	return signal.reason ?? new DOMException("This operation was aborted", "AbortError");
+ }
+ 
++/** Idle HTTP connections belong to one VM, never to a global cache. */
++export class HttpPool {
++	#idle = new Map<string, Set<{ duplex: ByteDuplex; timer: ReturnType<typeof setTimeout> }>>();
++	#closed = false;
++	#retire = new WeakMap<ByteDuplex, { current?: () => void; closed: boolean }>();
++	take(key: string): ByteDuplex | undefined {
++		const entries = this.#idle.get(key);
++		const entry = entries?.values().next().value;
++		if (!entry) return;
++		entries!.delete(entry);
++		if (!entries!.size) this.#idle.delete(key);
++		clearTimeout(entry.timer);
++		const state = this.#retire.get(entry.duplex);
++		if (state) state.current = undefined;
++		return entry.duplex;
++	}
++	put(key: string, duplex: ByteDuplex): void {
++		const entries = this.#idle.get(key) ?? new Set();
++		let state = this.#retire.get(duplex);
++		if (!state) {
++			state = { closed: false };
++			this.#retire.set(duplex, state);
++			const tracked = state;
++			const closed = (duplex as ByteDuplex & { closed?: Promise<unknown> }).closed;
++			const ended = () => { tracked.closed = true; tracked.current?.(); };
++			if (closed) void closed.then(ended, ended);
++		}
++		// Bound idle sockets and retire them before common server keep-alive
++		// deadlines. A stale connection must fail, never replay a POST whose
++		// transaction might already have committed.
++		if (this.#closed || state.closed || entries.size >= 8 || this.#idle.size >= 64) {
++			this.#dispose(duplex); return;
++		}
++		const retire = () => {
++			if (!entries.delete(entry)) return;
++			state!.current = undefined;
++			if (!entries.size) this.#idle.delete(key);
++			clearTimeout(entry.timer);
++			this.#dispose(duplex);
++		};
++		const entry = { duplex, timer: setTimeout(retire, 1000) };
++		(entry.timer as unknown as { unref?: () => void }).unref?.();
++		entries.add(entry);
++		this.#idle.set(key, entries);
++		// GuestSocket reports peer shutdown even while no response is being
++		// consumed, so a server restart also invalidates its idle connections.
++		state.current = retire;
++	}
++	#dispose(duplex: ByteDuplex): void {
++		void duplex.writable.abort().catch(noop);
++		void duplex.readable.cancel().catch(noop);
++	}
++	clear(): void {
++		for (const entries of this.#idle.values()) {
++			for (const entry of entries) {
++				const state = this.#retire.get(entry.duplex);
++				if (state) state.current = undefined;
++				clearTimeout(entry.timer); this.#dispose(entry.duplex);
++			}
++			entries.clear();
++		}
++		this.#idle.clear();
++	}
++	close(): void {
++		this.#closed = true;
++		this.clear();
++	}
++}
++
+ /**
+  * Fetch from a server in the guest: always connects to the guest's
+  * 127.0.0.1:<port>, the URL's port (default 80). Only http: URLs. The
+  * hostname goes only into the Host header. Takes what fetch() takes; a
+  * Request's own body is read in full first and sent with Content-Length,
+  * a ReadableStream (or other streaming) `init.body` is sent chunked.
+  * Redirects are returned, not followed. Rejects 101 Switching Protocols.
+  */
+-export async function fetchOver(connect: GuestConnect, input: string | URL | Request, init?: RequestInit): Promise<Response> {
++export async function fetchOver(connect: GuestConnect, input: string | URL | Request, init?: RequestInit, pool?: HttpPool): Promise<Response> {
+ 	const streaming = init?.body != null && !knownLength(init.body);
+ 	const req = new Request(input, streaming && !("duplex" in init!) ? ({ ...init, duplex: "half" } as RequestInit) : init);
+ 	const url = new URL(req.url);
+ 	if (url.protocol !== "http:") throw new TypeError(`fetchOver: only http: URLs are supported, not ${url.protocol}`);
+ 	const port = url.port ? Number(url.port) : 80;
+ 	const method = req.method;
+ 	const signal = req.signal;
+ 	if (signal.aborted) throw signalReason(signal);
+ 
+ 	// Body: bytes of known length, or a stream to send chunked.
+@@ -207,56 +278,66 @@ export async function fetchOver(connect: GuestConnect, input: string | URL | Req
+ 
+ 	let head = `${method} ${url.pathname}${url.search} HTTP/1.1\r\nHost: ${req.headers.get("host") ?? url.host}\r\n`;
+ 	for (const [name, value] of req.headers) {
+ 		if (name === "host" || SKIP_REQUEST.has(name)) continue;
+ 		head += `${name}: ${value}\r\n`;
+ 	}
+ 	if (!req.headers.has("accept-encoding")) head += "Accept-Encoding: identity\r\n";
+ 	if (bodyStream) head += "Transfer-Encoding: chunked\r\n";
+ 	else if (bodyBytes) head += `Content-Length: ${bodyBytes.length}\r\n`;
+ 	else if (method === "POST" || method === "PUT" || method === "PATCH") head += "Content-Length: 0\r\n";
+-	head += "Connection: close\r\n\r\n";
++	head += `Connection: ${pool ? "keep-alive" : "close"}\r\n\r\n`;
+ 	const headBytes = latin1Bytes(head);
+ 
+ 	// Connect, unless aborted first (a connect that ignores the signal is closed when it lands).
+ 	if (signal.aborted) throw signalReason(signal);
+ 	let onConnectAbort = noop;
+ 	const aborted = new Promise<never>((_, reject) => {
+ 		onConnectAbort = () => reject(signalReason(signal));
+ 		signal.addEventListener("abort", onConnectAbort, { once: true });
+ 	});
+-	const pending = connect(port, { signal });
++	const poolKey = `${url.origin}/${req.headers.get("host") ?? url.host}`;
++	const cached = pool?.take(poolKey);
++	const pending = cached ? Promise.resolve(cached) : connect(port, { signal });
+ 	let duplex: ByteDuplex;
+ 	try {
+ 		duplex = await Promise.race([pending, aborted]);
+ 	} catch (e) {
+ 		pending.then((d) => { d.writable.abort(e).catch(noop); d.readable.cancel(e).catch(noop); }, noop);
+ 		throw e;
+ 	} finally {
+ 		signal.removeEventListener("abort", onConnectAbort);
+ 	}
+ 
+ 	const writer = duplex.writable.getWriter();
+ 	const reader = duplex.readable.getReader();
+ 	const conn = new Input(reader);
+ 	let failure: unknown;
+ 	let finished = false;
+ 	let uploadDone = false;
++	let reusable = false;
+ 	let source: ReadableStreamDefaultReader<Uint8Array> | undefined;
+ 	let failBody: (e: unknown) => void = noop;
+ 
+ 	/** Close the connection: in order once the response is in, else (an error, an abort, a cancel) at once. */
+ 	const finish = (error?: unknown) => {
+ 		if (finished) return;
+ 		finished = true;
+ 		signal.removeEventListener("abort", onAbort);
+ 		source?.cancel(error).catch(noop);
++		if (error === undefined && uploadDone && reusable && !conn.buffered && !conn.eof) {
++			// Only a fully consumed, explicitly framed response is safe to
++			// reuse. Cancelled, EOF-delimited and early-upload responses close.
++			writer.releaseLock(); reader.releaseLock();
++			pool!.put(poolKey, duplex);
++			return;
++		}
+ 		if (error === undefined && uploadDone) writer.close().catch(noop);
+ 		else writer.abort(error).catch(noop);
+ 		reader.cancel(error).catch(noop);
+ 	};
+ 	const fail = (e: unknown) => {
+ 		if (finished) return;
+ 		failure ??= e;
+ 		failBody(e);
+ 		finish(e);
+ 	};
+@@ -310,20 +391,21 @@ export async function fetchOver(connect: GuestConnect, input: string | URL | Req
+ 		if (res.status > 599) throw malformed(`status ${res.status}`);
+ 		body = framing(method, res.status, res.headers);
+ 	} catch (e) {
+ 		fail(e);
+ 		throw failure;
+ 	}
+ 	if (finished) throw failure;
+ 
+ 	const headers = new Headers();
+ 	const connectionTokens = new Set(res.headers.filter(([n]) => n === "connection").flatMap(([, v]) => v.split(",").map((t) => t.trim().toLowerCase())));
++	reusable = !!pool && body.kind !== "eof" && !connectionTokens.has("close") && (res.version === "HTTP/1.1" || connectionTokens.has("keep-alive"));
+ 	try {
+ 		for (const [name, value] of res.headers) {
+ 			if (SKIP_RESPONSE.has(name) || connectionTokens.has(name)) continue;
+ 			if (name === "content-length" && body.kind !== "length") continue;
+ 			headers.append(name, value);
+ 		}
+ 	} catch {
+ 		const e = malformed("a header value Headers does not accept");
+ 		fail(e);
+ 		throw e;
+diff --git a/js/core/instance.ts b/js/core/instance.ts
+index f969cd4..7b930d1 100644
+--- a/js/core/instance.ts
++++ b/js/core/instance.ts
+@@ -14,21 +14,21 @@ import type { JitStats, KwemuStats } from "./jit.ts";
+ import type { ProfileOptions, ProfileReport, SamplerHandle, SamplerInit } from "./profile.ts";
+ import type { SoundHost, SoundInOption, SoundInStats, SoundOption, SoundState, SoundStats } from "./sound.ts";
+ import { CameraFrameStore, prepareCamera, type CameraFormat, type CameraOption, type CameraStats } from "./camera.ts";
+ import { VsockHost, type Vsock, type VsockStats } from "./vsock.ts";
+ import { inlineShm, type Shm, type ShmClient, type ShmStats } from "./shm.ts";
+ import { SerialHost, serialPorts, type Serial, type SerialOption, type SerialStats } from "./serial.ts";
+ import { BluetoothHost, type Bluetooth, type BluetoothOption, type BluetoothStats } from "./bluetooth.ts";
+ import { UsbHost, UsbWorkerSide, attachUsbBackends, usbPorts, type Usb, type UsbOption, type UsbStats } from "./usb.ts";
+ import type { GpuBackend, VirtioGpuStats } from "./virtio-gpu.ts";
+ import { attachOn, connectOn, execOn, spawnOn, ttySessions, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
+-import { fetchOver } from "./http.ts";
++import { fetchOver, HttpPool } from "./http.ts";
+ import { CommandTable, parseCommands, type CommandsOption, type HostCommand } from "./commands.ts";
+ import { MountTable, parseMounts, snapshotMountMismatch, type FsSource, type Mount, type MountOptions, type MountsOption } from "./mounts.ts";
+ import { prepareGl, startGl, type GlHost, type GlModuleSource, type GlOption } from "./gl.ts";
+ import { prepareVk, startVk, type VkHost, type VkOption, type VkPlatform } from "./vk.ts";
+ import { prepareVa, startVa, type VaHost, type VaOption } from "./va.ts";
+ import { inlineGpuLink, VirglGpuBackend } from "./gl-gpu.ts";
+ import { Kernel, bundledBoot, moduleIsMemory64, type ExitResult, type KernelStats, type MemoryStage, type NetDevice } from "./kernel.ts";
+ import { BootError, loadBytes, loadKernelModule, type BytesSource, type DownloadProgress, type KernelSource } from "./load.ts";
+ import { NetStack, type NetBackend, type NetStats, type NetTunnel } from "./net.ts";
+ import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
+@@ -715,31 +715,33 @@ export class KernelInstance implements KernelHandle {
+ 	#bluetooth: BluetoothHost | undefined;
+ 	#usb: UsbHost | undefined;
+ 	/** @internal Worker mode, in the worker: the bridge to the owner's UsbRemote. */
+ 	usbWorker: UsbWorkerSide | undefined;
+ 	#mounts = new MountTable(undefined, () => {});
+ 	#commands = new CommandTable(undefined, () => {});
+ 	#gl: GlHost | undefined;
+ 	#vk: VkHost | undefined;
+ 	#va: VaHost | undefined;
+ 	#tailscale: TailscaleClient | undefined;
++	#http = new HttpPool();
+ 
+ 	/** @internal Use createKernel(). */
+ 	constructor(kernel: Kernel, module: WebAssembly.Module, cmdline: string, net: NetDevice | undefined, compileMs: number) {
+ 		this.kernel = kernel;
+ 		this.module = module;
+ 		this.cmdline = cmdline;
+ 		this.net = net;
+ 		this.#compileMs = compileMs;
+ 		this.#out = new ConsoleOutput(() => !!kernel.result);
+ 		if (kernel.shm.enabled) this.#shm = inlineShm(kernel.shm);
+ 		this.exited = kernel.exited.then((res) => {
++			this.#http.close();
+ 			this.#gl?.shutdown();
+ 			this.#vk?.shutdown();
+ 			this.#va?.shutdown();
+ 			this.#commands.shutdown();
+ 			this.#mounts.shutdown();
+ 			this.#vsock?.shutdown();
+ 			this.#shm?.shutdown();
+ 			this.#serial?.shutdown();
+ 			this.#bluetooth?.shutdown();
+ 			if (this.usbWorker) this.usbWorker.shutdown();
+@@ -868,21 +870,21 @@ export class KernelInstance implements KernelHandle {
+ 		return this.#gate(() => execOn(this.#vsock, file, args, opts));
+ 	}
+ 
+ 	/** A raw byte stream to a TCP server on the guest's loopback (see KernelHandle.connect()). */
+ 	connect(port: number, opts?: ConnectOptions): Promise<GuestSocket> {
+ 		return this.#gate(() => connectOn(this.#vsock, port, opts));
+ 	}
+ 
+ 	/** HTTP/1.1 to a server on the guest's loopback (see KernelHandle.fetch()). */
+ 	fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+-		return fetchOver((port, o) => this.connect(port, o), input, init);
++		return fetchOver((port, o) => this.connect(port, o), input, init, this.#http);
+ 	}
+ 
+ 	/** Mount a host file system in the guest (mounts.ts; see KernelHandle.mount()). */
+ 	mount(path: string, fs: FsSource, opts?: MountOptions): Promise<Mount> {
+ 		return this.#mounts.mount(path, fs, opts);
+ 	}
+ 
+ 	get mounts(): ReadonlyMap<string, Mount> {
+ 		return this.#mounts.mounts;
+ 	}
+@@ -1021,20 +1023,22 @@ export class KernelInstance implements KernelHandle {
+ 	 * sessions survive in the guest and are listed in `ttys` for attach(). Host file systems are:
+ 	 * each mount's 9p session and the guest's open files on it (not the
+ 	 * files themselves; restore with the same `mounts`). Rejects while a
+ 	 * mount or unmount runs, or when a 9p request is in flight at the
+ 	 * snapshot point. `commit` stores the snapshot while the kernel waits
+ 	 * at that point, and the kernel stops only once it succeeded (with
+ 	 * `hold`, or waits on there until told to stop or go on); if it fails
+ 	 * the guest goes on (SnapshotOptions, SnapshotCommitError).
+ 	 */
+ 	snapshot(opts: SnapshotOptions = {}): Promise<KernelSnapshot> {
++		// Idle HTTP relays are host resources, not resumable guest sessions.
++		this.#http.clear();
+ 		const why = this.#mounts.snapshotBlocker(true);
+ 		if (why) return Promise.reject(new Error(`snapshot: ${why}`));
+ 		return this.kernel.snapshot(opts);
+ 	}
+ 
+ 	/**
+ 	 * Stop the kernel now (no clean shutdown: the guest is not told and
+ 	 * unflushed disk writes are lost; prefer typing `poweroff` or call
+ 	 * sync() first). Resolves
+ 	 * with the exit, which is the stop unless the kernel had already exited.
+diff --git a/js/core/worker-host.ts b/js/core/worker-host.ts
+index 1ada7b1..2fc0402 100644
+--- a/js/core/worker-host.ts
++++ b/js/core/worker-host.ts
+@@ -20,21 +20,21 @@ import type { DisplayFrame, DisplayMode, DisplayOption, DisplaySize } from "./di
+ import type { Evdev, InputState } from "./input.ts";
+ import type { SoundInOption, SoundOption, SoundState } from "./sound.ts";
+ import { cameraSourceCodecs, createCameraFrames, type CameraFormat, type CameraFrameStore, type CameraOption } from "./camera.ts";
+ import { createChunkRing } from "./camera-chunks.ts";
+ import { VsockHost, type VsockStats } from "./vsock.ts";
+ import { ShmClient, ShmError, ShmInPlace, type ShmCall, type ShmCallResult, type ShmLocal } from "./shm.ts";
+ import { SerialHost, serialPorts, type SerialOption } from "./serial.ts";
+ import { BluetoothHost, type BluetoothOption } from "./bluetooth.ts";
+ import { UsbRemote, usbPorts, usbTransfer, type UsbOption } from "./usb.ts";
+ import { attachOn, connectOn, execOn, spawnOn, ttySessions, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
+-import { fetchOver } from "./http.ts";
++import { fetchOver, HttpPool } from "./http.ts";
+ import { CommandTable, type HostCommand, type parseCommands } from "./commands.ts";
+ import { MountTable, type FsSource, type Mount, type MountOptions, type parseMounts } from "./mounts.ts";
+ import type { GlHost } from "./gl.ts";
+ import type { VkHost } from "./vk.ts";
+ import type { VaHost } from "./va.ts";
+ import type { GpuRenderer } from "./gl-gpu.ts";
+ import { CameraBridge, FrameClient, RemoteEvdev, SoundBridge, SoundInBridge } from "./worker-devices.ts";
+ import { SharedOwner, newSharedControl, sharedMemoryAvailable, type KernelTransport } from "./worker-shared.ts";
+ import type { CreateKernelOptions, InstanceStats, KernelHandle, Platform, BootProgress, VsockOption } from "./instance.ts";
+ import type { ExitResult } from "./kernel.ts";
+@@ -238,20 +238,21 @@ export class WorkerKernel implements KernelHandle {
+ 	#soundState: SoundState | undefined;
+ 	#soundIn: SoundInBridge | undefined;
+ 	#soundInState: SoundState | undefined;
+ 	#camera: CameraBridge | undefined;
+ 	/** With the camera option: the stream as the worker last reported it. */
+ 	#cameraFormat: CameraFormat | null | undefined;
+ 	#shared: SharedOwner | undefined;
+ 	#console: ConsoleRingReader | undefined;
+ 	#encoder: TextEncoder | undefined;
+ 	#vsock: VsockHost | undefined;
++	#http = new HttpPool();
+ 	#vsockOut: Uint8Array[] = [];
+ 	/** Packets sent to the guest (vsockIn of "snapshot-held" counts those the worker had delivered). */
+ 	#vsockSent = 0;
+ 	/** createKernel's mounts that a restore did not serve again (restoreMounts()). */
+ 	#mountsLeft: ReturnType<typeof parseMounts> | undefined;
+ 	#mounts: MountTable;
+ 	#commands: CommandTable;
+ 	#gl: GlHost | undefined;
+ 	#vk: VkHost | undefined;
+ 	#va: VaHost | undefined;
+@@ -677,20 +678,21 @@ export class WorkerKernel implements KernelHandle {
+ 		this.#camera?.close();
+ 		this.#shared?.close(() => new ShmError("ECONNABORTED", "read: the kernel exited"));
+ 		this.#shmInPlace?.close();
+ 		this.#shmLocal = undefined;
+ 		this.#gl?.shutdown();
+ 		this.#vk?.shutdown();
+ 		this.#va?.shutdown();
+ 		void this.#tailscale?.close();
+ 		this.#commands.shutdown();
+ 		this.#mounts.shutdown();
++		this.#http.close();
+ 		this.#vsock?.shutdown();
+ 		for (const resolve of this.#profiles.values()) resolve(this.#profile);
+ 		this.#profiles.clear();
+ 		for (const c of this.#shmCalls.values()) c.reject(new ShmError("ECONNABORTED", "the kernel exited"));
+ 		this.#shmCalls.clear();
+ 		this.#shm?.shutdown();
+ 		this.#serial?.shutdown();
+ 		this.#bluetooth?.shutdown();
+ 		this.#usb?.shutdown();
+ 		if (!this.#isStarted) this.#rejectStarted(new BootError("boot", res.reason, { cause: res.error }));
+@@ -881,21 +883,21 @@ export class WorkerKernel implements KernelHandle {
+ 		return this.#mounts.gate(() => this.#commands.gate(() => execOn(this.#vsock, file, args, opts)));
+ 	}
+ 
+ 	/** A raw byte stream to a TCP server on the guest's loopback, as inline (kwtty's CONNECT; the protocol runs on this thread). */
+ 	connect(port: number, opts?: ConnectOptions): Promise<GuestSocket> {
+ 		return this.#mounts.gate(() => this.#commands.gate(() => connectOn(this.#vsock, port, opts)));
+ 	}
+ 
+ 	/** HTTP/1.1 to a server on the guest's loopback, as inline (http.ts over connect()). */
+ 	fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+-		return fetchOver((port, o) => this.connect(port, o), input, init);
++		return fetchOver((port, o) => this.connect(port, o), input, init, this.#http);
+ 	}
+ 
+ 	/** Host file systems in the guest, as inline (mounts.ts): the 9p server and the handlers run on this thread. */
+ 	mount(path: string, fs: FsSource, opts?: MountOptions): Promise<Mount> {
+ 		return this.#mounts.mount(path, fs, opts);
+ 	}
+ 
+ 	get mounts(): ReadonlyMap<string, Mount> {
+ 		return this.#mounts.mounts;
+ 	}
+@@ -1049,20 +1051,22 @@ export class WorkerKernel implements KernelHandle {
+ 
+ 	/**
+ 	 * Save the machine, as KernelInstance.snapshot(): the worker takes the
+ 	 * snapshot and transfers it here (its memory is not copied again).
+ 	 * Resume it with createKernel({ restore }), in worker mode or inline.
+ 	 * Host file systems are kept only with `commit`, while the kernel waits
+ 	 * at its consistent point (#commitHeld()); otherwise it rejects while
+ 	 * they are mounted.
+ 	 */
+ 	snapshot(opts: SnapshotOptions = {}): Promise<KernelSnapshot> {
++		// Idle HTTP relays are host resources, not resumable guest sessions.
++		this.#http.clear();
+ 		if (this.#result) return Promise.reject(new Error(`snapshot: the kernel has exited (${this.#result.reason})`));
+ 		const { commit, hold } = opts;
+ 		const why = this.#mounts.snapshotBlocker(!!commit);
+ 		if (why) return Promise.reject(new Error(`snapshot: ${why}`));
+ 		if (commit !== undefined && typeof commit !== "function") return Promise.reject(new TypeError("snapshot: commit must be a function"));
+ 		if (hold !== undefined && (typeof hold !== "function" || !commit)) return Promise.reject(new TypeError("snapshot: hold must be a function, and needs commit"));
+ 		const id = this.#nextSync++;
+ 		return new Promise((resolve, reject) => {
+ 			this.#snapshots.set(id, { resolve, reject, commit, hold });
+ 			const drop = opts.dropCaches === undefined ? {} : { dropCaches: opts.dropCaches };
+diff --git a/test/http.test.ts b/test/http.test.ts
+index ece69e3..08f67cc 100644
+--- a/test/http.test.ts
++++ b/test/http.test.ts
+@@ -472,10 +472,65 @@ test("backpressure: the body is read from the connection only as the consumer re
+ 	}
+ 	await tick(20);
+ 	assert.ok(produced <= 10 * CHUNK, `produced ${produced} with nobody reading`);
+ 	for (;;) {
+ 		const { done, value } = await reader.read();
+ 		if (done) break;
+ 		consumed += value.length;
+ 	}
+ 	assert.equal(consumed, TOTAL);
+ });
++
++// Real TCP servers exercise keep-alive framing and shutdown, including the
++// critical rule that a lost POST response must never replay its transaction.
++test('HTTP pool reuses real TCP sockets after complete responses only', async (t) => {
++	const { createServer } = await import('node:http');
++	const { createConnection } = await import('node:net');
++	const { Readable, Writable } = await import('node:stream');
++	const { default: EventEmitter } = await import('node:events');
++	const once = EventEmitter.once;
++	const { HttpPool } = await import('../js/core/http.ts');
++	let connections = 0, transactions = 0;
++	const server = createServer((req, res) => {
++		transactions++;
++		if (req.url === '/lost') { req.socket.destroy(); return; }
++		if (req.url === '/close') res.setHeader('Connection', 'close');
++		if (req.url === '/chunked') { res.write('chunk'); res.end('ed'); return; }
++		if (req.url === '/cancel') { res.write('partial'); return; }
++		res.end(String(transactions));
++	});
++	server.on('connection', () => connections++);
++	server.listen(0, '127.0.0.1');
++	await once(server, 'listening');
++	const port = (server.address() as import('node:net').AddressInfo).port;
++	const connect: GuestConnect = async (port) => {
++		const socket = createConnection({ port, host: '127.0.0.1' });
++		const closed = new Promise<void>((resolve) => socket.once('close', resolve));
++		await once(socket, 'connect');
++		return { readable: Readable.toWeb(socket) as unknown as ByteDuplex["readable"], writable: Writable.toWeb(socket) as unknown as ByteDuplex["writable"], closed };
++	};
++	const pool = new HttpPool();
++	t.after(() => { pool.close(); server.closeAllConnections(); server.close(); });
++	const request = (path = '/', init?: RequestInit) => fetchOver(connect, `http://127.0.0.1:${port}${path}`, init, pool);
++	assert.equal(await (await request()).text(), '1');
++	assert.equal(await (await request('/chunked')).text(), 'chunked');
++	assert.equal(await (await request()).text(), '3');
++	assert.equal(connections, 1);
++	await (await request('/close')).text();
++	await (await request()).text();
++	assert.equal(connections, 2);
++	const partial = await request('/cancel');
++	await partial.body!.cancel();
++	await (await request()).text();
++	assert.equal(connections, 3);
++	const before = transactions;
++	await assert.rejects(request('/lost', { method: 'POST' }));
++	assert.equal(transactions, before + 1);
++	await (await request()).text();
++	assert.equal(connections, 4);
++	await tick(1100);
++	await (await request()).text();
++	assert.equal(connections, 5, 'idle connections expire');
++	pool.clear();
++	await (await request()).text();
++	assert.equal(connections, 6, 'snapshot preparation retires idle sockets');
++});

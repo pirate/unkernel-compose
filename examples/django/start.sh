@@ -9,4 +9,6 @@ if ! sha256sum -c "$stamp" >/dev/null 2>&1; then
     sha256sum requirements.txt > "$stamp"
 fi
 python manage.py migrate --noinput
-exec python -m gunicorn app.wsgi:application --bind 0.0.0.0:8000 --workers 1 --threads 4 --timeout 120
+# Separate Python processes let the guest CPUs run requests in parallel.
+# Keep HTTP connections open so each request can reuse its TCP relay.
+exec python -m gunicorn app.wsgi:application --bind 0.0.0.0:8000 --workers "${WEB_CONCURRENCY:-$(getconf _NPROCESSORS_ONLN)}" --worker-class gthread --threads 1 --timeout 120

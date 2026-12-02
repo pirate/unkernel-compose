@@ -8,11 +8,20 @@
     "build:image": "node scripts/image.mjs",
     "dev": "node scripts/serve.mjs",
     "test": "node scripts/check-vm.mjs",
-    "test:vm": "node scripts/check-vm.mjs"
+    "test:vm": "node scripts/check-vm.mjs",
+    "prebuild": "node scripts/unkernel.mjs",
+    "pretest": "npm run test:unkernel",
+    "test:unkernel": "node scripts/unkernel.mjs && tsc -p build/unkernel --noEmit && node --test build/unkernel/test/http.test.ts build/unkernel/test/ws.test.ts",
+    "pretest:vm": "npm run test:unkernel"
   },
   "dependencies": {
     "@xterm/addon-fit": "0.11.0",
     "@xterm/xterm": "6.0.0",
     "unkernel": "0.3.0-261130-3ef745b"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "obuild": "0.4.45",
+    "typescript": "7.0.2"
   }
 }
