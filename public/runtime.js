@@ -34,8 +34,17 @@ async function docker(args) {
 }
 async function refresh() {
   if (!vm || state.status !== 'Running') return;
-  const lines = await command('/usr/bin/docker', ['ps', '-a', '--format', '{{json .}}']);
-  const containers = lines.trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+  // Starting the Go CLI on every dashboard poll spends emulated CPU time on
+  // process initialization. Read the same Engine through its existing Unix
+  // socket so status polling leaves more CPU time for the running containers.
+  const json = await command('/usr/bin/curl', ['--silent', '--show-error', '--fail', '--max-time', '10', '--unix-socket', '/var/run/docker.sock', 'http://localhost/containers/json?all=1']);
+  const containers = JSON.parse(json).map(container => ({
+    ID: container.Id, Names: container.Names.map(name => name.replace(/^\//, '')).join(','),
+    Image: container.Image, State: container.State, Status: container.Status,
+    Ports: container.Ports.map(port => port.PublicPort
+      ? `${port.IP || '0.0.0.0'}:${port.PublicPort}->${port.PrivatePort}/${port.Type}`
+      : `${port.PrivatePort}/${port.Type}`).join(', '),
+  }));
   update({ containers, cpus: vm.stats().cpus });
   return containers;
 }

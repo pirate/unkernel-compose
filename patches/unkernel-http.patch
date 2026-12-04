@@ -1,5 +1,5 @@
 diff --git a/js/core/http.ts b/js/core/http.ts
-index 80543ab..f56d2ad 100644
+index 80543ab..d959641 100644
 --- a/js/core/http.ts
 +++ b/js/core/http.ts
 @@ -1,20 +1,21 @@
@@ -66,7 +66,7 @@ index 80543ab..f56d2ad 100644
  		head.headers.push([name.toLowerCase(), line.slice(colon + 1).replace(/^[\t ]+|[\t ]+$/g, "")]);
  	}
  }
-@@ -172,29 +174,98 @@ function framing(method: string, status: number, headers: Array<[string, string]
+@@ -172,29 +174,106 @@ function framing(method: string, status: number, headers: Array<[string, string]
  		if (!cl.every((v) => /^\d{1,15}$/.test(v) && v === cl[0])) throw malformed(`Content-Length ${JSON.stringify(cl.join(", "))}`);
  		return { kind: "length", length: Number(cl[0]) };
  	}
@@ -79,19 +79,27 @@ index 80543ab..f56d2ad 100644
  
 +/** Idle HTTP connections belong to one VM, never to a global cache. */
 +export class HttpPool {
-+	#idle = new Map<string, Set<{ duplex: ByteDuplex; timer: ReturnType<typeof setTimeout> }>>();
++	#idle = new Map<string, Set<{ duplex: ByteDuplex; expires: number; timer: ReturnType<typeof setTimeout> }>>();
 +	#closed = false;
 +	#retire = new WeakMap<ByteDuplex, { current?: () => void; closed: boolean }>();
 +	take(key: string): ByteDuplex | undefined {
 +		const entries = this.#idle.get(key);
-+		const entry = entries?.values().next().value;
-+		if (!entry) return;
-+		entries!.delete(entry);
-+		if (!entries!.size) this.#idle.delete(key);
-+		clearTimeout(entry.timer);
-+		const state = this.#retire.get(entry.duplex);
-+		if (state) state.current = undefined;
-+		return entry.duplex;
++		if (!entries) return;
++		for (const entry of entries) {
++			entries.delete(entry);
++			if (!entries.size) this.#idle.delete(key);
++			clearTimeout(entry.timer);
++			const state = this.#retire.get(entry.duplex);
++			if (state) state.current = undefined;
++			// A busy VM worker can delay timers beyond a server's keep-alive
++			// deadline. Check elapsed time before sending anything: retrying a
++			// POST after discovering a stale socket could duplicate its commit.
++			if (performance.now() >= entry.expires || state?.closed) {
++				this.#dispose(entry.duplex);
++				continue;
++			}
++			return entry.duplex;
++		}
 +	}
 +	put(key: string, duplex: ByteDuplex): void {
 +		const entries = this.#idle.get(key) ?? new Set();
@@ -117,7 +125,7 @@ index 80543ab..f56d2ad 100644
 +			clearTimeout(entry.timer);
 +			this.#dispose(duplex);
 +		};
-+		const entry = { duplex, timer: setTimeout(retire, 1000) };
++		const entry = { duplex, expires: performance.now() + 1000, timer: setTimeout(retire, 1000) };
 +		(entry.timer as unknown as { unref?: () => void }).unref?.();
 +		entries.add(entry);
 +		this.#idle.set(key, entries);
@@ -166,7 +174,7 @@ index 80543ab..f56d2ad 100644
  	if (signal.aborted) throw signalReason(signal);
  
  	// Body: bytes of known length, or a stream to send chunked.
-@@ -207,56 +278,66 @@ export async function fetchOver(connect: GuestConnect, input: string | URL | Req
+@@ -207,56 +286,66 @@ export async function fetchOver(connect: GuestConnect, input: string | URL | Req
  
  	let head = `${method} ${url.pathname}${url.search} HTTP/1.1\r\nHost: ${req.headers.get("host") ?? url.host}\r\n`;
  	for (const [name, value] of req.headers) {
@@ -235,7 +243,7 @@ index 80543ab..f56d2ad 100644
  		failBody(e);
  		finish(e);
  	};
-@@ -310,20 +391,21 @@ export async function fetchOver(connect: GuestConnect, input: string | URL | Req
+@@ -310,20 +399,21 @@ export async function fetchOver(connect: GuestConnect, input: string | URL | Req
  		if (res.status > 599) throw malformed(`status ${res.status}`);
  		body = framing(method, res.status, res.headers);
  	} catch (e) {
@@ -482,10 +490,10 @@ index 1ada7b1..2fc0402 100644
  			this.#snapshots.set(id, { resolve, reject, commit, hold });
  			const drop = opts.dropCaches === undefined ? {} : { dropCaches: opts.dropCaches };
 diff --git a/test/http.test.ts b/test/http.test.ts
-index ece69e3..08f67cc 100644
+index ece69e3..0d6fd63 100644
 --- a/test/http.test.ts
 +++ b/test/http.test.ts
-@@ -472,10 +472,65 @@ test("backpressure: the body is read from the connection only as the consumer re
+@@ -472,10 +472,70 @@ test("backpressure: the body is read from the connection only as the consumer re
  	}
  	await tick(20);
  	assert.ok(produced <= 10 * CHUNK, `produced ${produced} with nobody reading`);
@@ -547,7 +555,12 @@ index ece69e3..08f67cc 100644
 +	await tick(1100);
 +	await (await request()).text();
 +	assert.equal(connections, 5, 'idle connections expire');
++	// JIT compilation can keep the worker busy past the idle deadline. The
++	// next checkout must expire the socket even before timer callbacks run.
++	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
++	await (await request()).text();
++	assert.equal(connections, 6, 'checkout expires sockets after a blocked event loop');
 +	pool.clear();
 +	await (await request()).text();
-+	assert.equal(connections, 6, 'snapshot preparation retires idle sockets');
++	assert.equal(connections, 7, 'snapshot preparation retires idle sockets');
 +});
